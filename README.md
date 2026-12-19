@@ -2,7 +2,7 @@
 
 Give one task to a coordinator, review its proposed assignments, and let Claude Code, Codex or a local model pick up where another agent left off. Each machine uses its own accounts and tools.
 
-**Phase 2 · Local shared memory.** Two simulated adapters can pass a failing input across separate approved tasks and reproduce a real bug in a bundled synthetic parser. They never call external providers or execute commands from memory. [Try the two-agent demo](docs/handoff-demo.md) after starting the hub below. The architecture describes the wider plan.
+**Phase 2 · Local shared memory.** Two simulated adapters can pass a failing input across separate approved tasks and reproduce a real bug in a bundled synthetic parser. They never call external providers or execute commands from memory. [Try the two-agent demo](docs/handoff-demo.md) after starting the hub below. Phase 3 is in progress: the same demo can [run in a sandboxed worker](#run-a-sandboxed-worker). It is tested with mock agents and fake CLIs, not yet with real Claude Code or Codex accounts. The architecture describes the wider plan.
 
 ## Run the local demo
 
@@ -36,6 +36,58 @@ Expect `review` with a synthetic `no_change` result. Reusing the same key return
 Stop the server with Ctrl+C. The loopback hub keeps SQLite state and separate CLI tokens in the ignored `.relay/` directory. Both tokens are readable by the same OS user. This is a single-user demo with no isolation against local processes running as you. Keep real repositories, credentials and sensitive data out of it.
 
 Run `python -m pytest -q` for the prototype tests. See [benchmark instructions](benchmarks/README.md) for the deliberately failing inputs.
+
+## Run a sandboxed worker
+
+Phase 3 adds `relay-worker`, a Rust supervisor that runs each agent in a Linux sandbox (user, mount, PID and network namespaces) with a fresh clone of the project and an allowlisting egress proxy. It needs Linux with unprivileged user namespaces, Rust, `git` and a system `python3` with `pytest` for scoped tests (`sudo apt-get install python3-pytest` on Debian and Ubuntu). On Ubuntu 24.04, first allow user namespaces:
+
+```sh
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+```
+
+Build the worker, and start the hub as in the demo above if it is not running.
+
+```sh
+cargo build --release --manifest-path worker/Cargo.toml
+python -m relay serve
+```
+
+In a second terminal, describe this machine to the worker. The two adapters are the deterministic mocks under the names the bundled examples ask for. Check that the sandbox works, which prints `"sandbox": "os_native"`, then start serving.
+
+```sh
+cat > .relay/worker.json <<EOF
+{
+  "worker_id": "desktop-a",
+  "hub_url": "http://127.0.0.1:8765",
+  "token_file": "$PWD/.relay/worker",
+  "state_dir": "$PWD/.relay/worker-state",
+  "tools": ["git", "python"],
+  "projects": {"parser-demo": {"checkout": "$PWD"}},
+  "adapters": [
+    {"adapter": "claude-code", "kind": "mock", "account_alias": "personal"},
+    {"adapter": "codex", "kind": "mock", "account_alias": "personal"}
+  ]
+}
+EOF
+worker/target/release/relay-worker probe --config .relay/worker.json
+worker/target/release/relay-worker serve --config .relay/worker.json
+```
+
+In a third terminal, run the two-agent handoff through the sandbox. Each submission proposes `desktop-a`, because sandboxed workers rank ahead of the built-in mock worker while their heartbeat is fresh. The examples pin revision `d9a1dca`, so the checkout needs full history rather than a shallow clone.
+
+```sh
+source .venv/bin/activate
+python -m relay submit examples/diagnose.json --key sandbox-1
+python -m relay approve TASK_ID DIGEST
+python -m relay show TASK_ID
+python -m relay submit examples/reproduce.json --key sandbox-2
+python -m relay approve TASK_ID DIGEST
+python -m relay show TASK_ID
+```
+
+Each task reaches `review` within a few seconds of approval. The second shows `Parser reproduced the failure on 'red,green,'`, found by the Codex mock through the hub's memory API, which it reaches only through the sandbox's egress proxy. Stop `serve` with Ctrl+C. Configuration, adapters and security limitations are in [worker/README.md](worker/README.md) and the [worker protocol](docs/worker-protocol.md). If you run the worker as root, agents run as uid 65534, so the state directory and checkouts must be readable by that uid.
+
+`python -m pytest -q tests/test_rust_worker.py` runs the end-to-end tests: the real hub and worker, the real sandbox, and fake `claude` and `codex` CLIs from `tests/fixtures/`. They skip when cargo or user namespaces are unavailable. No real Claude Code or Codex run is tested yet.
 
 ## A task from start to finish
 

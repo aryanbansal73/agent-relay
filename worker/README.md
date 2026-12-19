@@ -16,6 +16,8 @@ The unit tests run the supervisor against a fake hub with a test-only host launc
 
 The Python side of the mock adapter is tested from the repository root with `python -m pytest -q tests/test_mock_agent.py`.
 
+`python -m pytest -q tests/test_rust_worker.py` runs the worker against the real hub through the real sandbox: the phase 1 and 2 exit tests, and the phase 3 checks that fake `claude` and `codex` CLIs (`tests/fixtures/fake_claude.py`, `tests/fixtures/fake_codex.py`) can prove. It builds the debug binary with cargo (or uses `RELAY_WORKER_BIN`) and skips when cargo or user namespaces are unavailable; `RELAY_REQUIRE_SANDBOX=1` turns those skips into failures, as in CI.
+
 ## Configuration
 
 `relay-worker <command> --config worker.json`. The format is in [Worker configuration](../docs/worker-protocol.md#worker-configuration). Parsing is strict:
@@ -47,5 +49,5 @@ When `sandbox::probe()` fails, the worker reports `sandbox: none` and does not c
 - The provider credential is in the agent's environment, so a compromised agent can read it. The sandbox only lets it reach the configured provider endpoints, and the supervisor redacts the value from what it reports. Redaction only catches the literal value.
 - Agent version checks run `binary --version` on the host, outside the sandbox, without credentials.
 - The project checkout is cloned on the host with hooks and fsmonitor disabled and global and system git config ignored, before any agent code runs. Evidence commands (`git add`, `git diff`, `pytest`) then run on agent-modified files inside no-network sandboxes, so they are only as trusted as the agent's output.
-- The supervisor starts the stop sequence `grace + 1` seconds before `wall_seconds` (for limits longer than twice that), so the timeout report reaches the hub before the lease's own deadline.
+- The supervisor starts the stop sequence `grace + 1` seconds before `wall_seconds`, each part capped at a quarter of `wall_seconds`, so the timeout report reaches the hub before the lease's own deadline. Short limits therefore get a short grace period.
 - No seccomp filter, Linux only, and a shared worker token until phase 4. See [Limitations](../docs/worker-protocol.md#limitations).

@@ -99,14 +99,14 @@ Rank eligible pairs by the position of the adapter in `allowed_adapters`, then p
 - `credential.file` holds the secret. The supervisor reads it, passes it only in the agent's environment as `credential.env`, and redacts its value from every event, artifact and log line.
 - `tested_versions`: the supervisor runs `binary --version` outside the sandbox. A version not in the list makes the adapter `disabled`.
 - `local` adapters require `endpoint` to be a loopback address and always report `egress: none`. Their only reachable destination is that endpoint.
-- `mock` adapters run `relay/mock_agent.py` with the system Python. `simulate` can be `{"rate_limited": {"resets_in_seconds": 600}}` or `{"sleep_seconds": N}` for benchmark cases B09 and B11. Mock adapters report version `0.0.0-synthetic` and egress `none` (or `provider_only` with the hub as their only destination when a memory token is needed).
+- `mock` adapters run `relay/mock_agent.py` with the system Python. `simulate` can be `{"rate_limited": {"resets_in_seconds": 600}}` or `{"sleep_seconds": N}` for benchmark cases B09 and B11. Mock adapters report version `0.0.0-synthetic` and egress `none`. A lease with a memory token still gives a mock run the hub as its only destination, which only `parser-handoff` tasks get and those are never `local_only`.
 - When the supervisor runs as root and `host_uid` is null, it maps the sandbox user to uid and gid 65534.
 
 ## Job lifecycle
 
 1. **Heartbeat** every 10 seconds while serving, and once before each claim. `sandbox` is `os_native` only if `sandbox::probe()` succeeds, otherwise `none`.
 2. **Claim.** `POST /v1/leases/claim` with the configured `worker_id`.
-3. **Local policy.** The supervisor refuses, with a non-retryable `sandbox_violation` failure, any lease whose plan names another worker, an unconfigured adapter or project, an adapter that is not `ready`, a `local_only` task on an adapter that is not `local`, or an allowed action outside `read_inputs`, `edit_sandbox`, `run_scoped_tests`, `return_patch`, `propose_handoff` and `review_patch`.
+3. **Local policy.** The supervisor refuses, with a non-retryable `sandbox_violation` failure, any lease whose plan names another worker, an unconfigured adapter or project, an adapter that is not `ready`, a `local_only` task on an adapter that is not `local` or a `mock` adapter without a memory token (the only two that run with no external egress), or an allowed action outside `read_inputs`, `edit_sandbox`, `run_scoped_tests`, `return_patch`, `propose_handoff` and `review_patch`.
 4. **Prepare** `state_dir/jobs/<attempt_id>/`:
    - `work/` is a fresh `git clone --no-hardlinks` of the project checkout at `base_commit`, or an empty directory when the project has no checkout. The clone runs on the host with hooks disabled and before any agent code runs.
    - `job/job.json` holds `task_id`, `attempt_id`, `lease_id`, `task`, `plan`, and `hub_url` when a memory token exists.
@@ -114,7 +114,7 @@ Rank eligible pairs by the position of the adapter in `allowed_adapters`, then p
    - `home/` becomes `$HOME`.
 5. **Run** the adapter inside the sandbox. The environment is exactly `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=/home/agent`, `LANG=C.UTF-8`, `TMPDIR=/tmp`, `RELAY_JOB=/job/job.json`, the proxy variables when egress is allowed, `RELAY_LEASE_TOKEN` when the lease has a memory token, the adapter credential, and the adapter's telemetry opt-outs.
 6. **Stream.** Parse adapter output into `progress` events, at most one every 3 seconds, at most 500 characters, redacted. Renew the lease every 20 seconds. If a renew or progress event is refused because the lease is no longer active, interrupt the agent, wait 5 seconds, kill the sandbox and send nothing more.
-7. **Deadline.** At `limits.wall_seconds` after the claim, interrupt, wait 5 seconds, kill, and report `timeout`. Timeouts are retryable only when the allowed actions are all read-only (`read_inputs`, `run_scoped_tests`, `review_patch`).
+7. **Deadline.** The hub's lease deadline is the claim time plus `limits.wall_seconds`, so the supervisor stops early enough for the report to arrive first: it interrupts at `wall_seconds` minus a margin after it received the claim, waits a grace period, kills, and reports `timeout`. The grace period is 5 seconds and the margin is the grace plus 1 second, each capped at a quarter of `wall_seconds`. Timeouts are retryable only when the allowed actions are all read-only (`read_inputs`, `run_scoped_tests`, `review_patch`).
 8. **Evidence.** After a clean exit, run `git diff --binary <base>` inside a sandbox with no network. A non-empty diff is uploaded as a `patch` artifact when `return_patch` is allowed. When `run_scoped_tests` is allowed and some task input is a test file (`tests/...` or `test_*.py`), run `python3 -m pytest -q <those inputs>` inside a sandbox with no network and upload the redacted output as a `test_log` artifact.
 9. **Finish** with exactly one `result` or `failure` event. Outcome is `patch` when a patch was uploaded, `review` when `review_patch` is allowed and the agent produced a report, `report` when the agent produced text, else `no_change`. `handoff_id` is the agent's own when it supplied one, otherwise `ho_` plus the SHA-256 of `<adapter>:<attempt_id>`. Any refused egress during the run makes the job fail with `sandbox_violation` and the refused destinations in the detail.
 10. **Clean up** the job directory unless `keep_jobs` is true in the config.
@@ -136,7 +136,7 @@ Command: `<binary> --bare -p <prompt> --output-format stream-json --verbose --pe
 
 ### Codex (`kind: codex`)
 
-Command: `<binary> exec --json --sandbox workspace-write --ephemeral --skip-git-repo-check -o /job/last-message.txt <prompt>`, with `CODEX_HOME=/home/agent/.codex`.
+Command: `<binary> exec --json --sandbox workspace-write --ephemeral --skip-git-repo-check -o /home/agent/last-message.txt <prompt>`, with `CODEX_HOME=/home/agent/.codex`. `/job` is read-only, so the last message goes to `$HOME`.
 
 | Event | Becomes |
 | --- | --- |
