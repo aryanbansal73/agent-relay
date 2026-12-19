@@ -1,3 +1,5 @@
+> Update after PR #9 merged into main. The notes below describe the earlier branch. See [recovery](recovery.md) for the current restore and signing workflow. The passkey challenge now includes the approve or reject decision.
+
 # Handoff: state of the phase-3 branch (2026-12-19)
 
 This note is for the next session that picks up the work. PRs #7 and #8 are merged into `main`. Branch `phase-3` is PR #9 against `main`.
