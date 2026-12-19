@@ -35,6 +35,8 @@ An initial planner can use simple rules. Later, a model may suggest decompositio
 | POST /v1/workers/heartbeat | Authenticate the device and accept capabilities, occupancy and health. Ignore any self-asserted access grants. |
 | POST /v1/leases/claim | Long-poll for one authorized assignment. Return attempt ID, expiry and scoped input references. |
 | POST /v1/leases/{id}/events | Renew, report progress or submit results with a monotonic sequence number. Deduplicate repeats. |
+| POST /v1/leases/{id}/artifacts | Upload a patch, test log or report while the lease is active. Return its digest. |
+| GET /v1/tasks/{id}/artifacts | Owner lists or reads a task's artifacts by digest. |
 | POST /v1/memory/search | Derive scope from the authenticated task. Return authorized excerpts with source IDs. |
 
 ### Failure handling

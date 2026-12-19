@@ -17,6 +17,7 @@ PAIRS = {
     "examples/handoff.json": "schemas/handoff.schema.json",
     "examples/worker-capabilities.json": "schemas/worker-capabilities.schema.json",
     "examples/lease-event.json": "schemas/lease-event.schema.json",
+    "examples/lease-event-steering-ack.json": "schemas/lease-event.schema.json",
     "examples/pipeline.json": "schemas/pipeline.schema.json",
 }
 

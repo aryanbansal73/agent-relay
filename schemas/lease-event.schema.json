@@ -16,6 +16,7 @@
     "type": {"enum": ["renew", "progress", "steering_ack", "result", "failure", "stopped"]},
     "progress": {"type": "string", "maxLength": 500},
     "steering_message_id": {"type": "string"},
+    "steering_status": {"enum": ["delivered", "unsupported"]},
     "result": {
       "type": "object",
       "additionalProperties": false,
@@ -52,6 +53,6 @@
   "allOf": [
     {"if": {"properties": {"type": {"const": "result"}}}, "then": {"required": ["result", "usage"]}},
     {"if": {"properties": {"type": {"const": "failure"}}}, "then": {"required": ["failure"]}},
-    {"if": {"properties": {"type": {"const": "steering_ack"}}}, "then": {"required": ["steering_message_id"]}}
+    {"if": {"properties": {"type": {"const": "steering_ack"}}}, "then": {"required": ["steering_message_id", "steering_status"]}}
   ]
 }

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -15,6 +16,8 @@ WAIT = dict(worker_id=None, adapter=None, reason="no eligible worker")
 
 def result(lease):
     body = json.loads((EXAMPLES / "lease-event.json").read_text())
+    # Since phase 3 a patch_digest must name a patch uploaded on the attempt; these leases upload none.
+    body["result"] = {k: v for k, v in body["result"].items() if k != "patch_digest"}
     return dict(body, lease_id=lease["lease_id"], attempt_id=lease["attempt_id"])
 
 
@@ -117,3 +120,42 @@ def test_renewal_never_exceeds_wall_limit(store, monkeypatch):
         store.event(key, result(lease))
     assert store.get(task_id)["status"] == "uncertain"
     assert store.claim("local-mock") is None
+
+
+def heartbeat_body(state, **quota):
+    body = json.loads((EXAMPLES / "worker-capabilities.json").read_text())
+    body["worker_id"] = "local-mock"
+    body["adapters"] = [{"adapter": "mock-a", "version": "0.0.0-synthetic", "account_alias": "t", "egress": "none",
+                         "state": state, **({"quota": {"source": "provider_reported", **quota}} if quota else {})}]
+    return body
+
+
+def test_agent_supplied_reset_is_clamped_and_owner_can_clear_limits(tmp_path):
+    now = 1_800_000_000
+    with closing(Store(tmp_path / "t.db", clock=lambda: now)) as store:
+        year_4000 = "4000-01-01T00:00:00Z"
+        limits = store.heartbeat(heartbeat_body("rate_limited", resets_at=year_4000, limit_type="five_hour"))
+        (limit,) = limits
+        until = datetime.fromisoformat(limit["until"].replace("Z", "+00:00")).timestamp()
+        assert until == now + 24 * 3600
+        assert [entry["worker_id"] for entry in store.limits()] == ["local-mock"]
+        assert store.clear_limits(adapter="other") == 0
+        assert store.clear_limits(worker_id="local-mock", adapter="mock-a") == 1
+        assert store.limits() == []
+
+
+def test_ready_heartbeat_lifts_auth_failed_but_not_rate_limit(tmp_path):
+    now = 1_800_000_000
+    with closing(Store(tmp_path / "t.db", clock=lambda: now)) as store:
+        with store._transaction() as db:
+            store._limit(db, "local-mock", "mock-a", now + 3600, "auth_failed on attempt a1")
+            store._limit(db, "local-mock", "mock-b", now + 3600, "rate_limited on attempt a2")
+        ready = heartbeat_body("ready")
+        ready["adapters"].append(dict(ready["adapters"][0], adapter="mock-b"))
+        # Sent at the moment of the failure: not evidence that the credentials were fixed.
+        ready["sent_at"] = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        store.heartbeat(ready)
+        assert sorted(entry["adapter"] for entry in store.limits()) == ["mock-a", "mock-b"]
+        ready["sent_at"] = datetime.fromtimestamp(now + 60, timezone.utc).isoformat()
+        store.heartbeat(ready)
+        assert [entry["adapter"] for entry in store.limits()] == ["mock-b"]

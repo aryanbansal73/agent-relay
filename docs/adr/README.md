@@ -7,6 +7,7 @@ Each file records one decision: the context, the choice, and what it costs. Numb
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-python-worker-until-phase-3.md) | Prototype the worker in Python until phase 3 | Proposed |
 | [0003](0003-own-worker-protocol-evaluate-a2a.md) | Keep the lease protocol, evaluate A2A as a facade | Proposed |
+| [0004](0004-dashboard-static-no-build.md) | Serve the dashboard as static files with no build step | Accepted |
 
 Template:
 

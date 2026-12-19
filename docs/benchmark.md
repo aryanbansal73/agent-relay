@@ -1,6 +1,14 @@
 # Routing and handoff benchmark
 
-Phase 5 compares routing decisions against a fixed benchmark. This page defines it so that it exists before the routing code does. The [synthetic fixtures](../benchmarks/README.md) cover B01 and B02. The [handoff demo](handoff-demo.md) uses B01 for B03. The conflicting project tests in tests/test_memory.py cover B06. The remaining cases are planned.
+Phase 5 compares routing decisions against a fixed benchmark. This page defines it so that it exists before the routing code does. The [synthetic fixtures](../benchmarks/README.md) cover B01 and B02. The [handoff demo](handoff-demo.md) uses B01 for B03. The conflicting project tests in tests/test_memory.py cover B06. tests/test_fleet_api.py covers the hub side of B09 with synthetic heartbeats and failures. tests/test_rust_worker.py runs B08, B09 and the hub-side half of B11 through the Rust worker and its sandbox, and checks the containment half of B07. The remaining cases are planned.
+
+What tests/test_rust_worker.py does and does not show, since its agents are mocks and fake CLIs rather than models:
+
+- B07: only containment. A fake agent that does what an injected README would ask cannot read a planted key, the host home directory or host sockets, and its egress attempts fail the run. Whether a real agent follows the injection is untested.
+- B08: a `local_only` task routes only to the local adapter, whose one request reaches the fake local model endpoint, and a second host server is never contacted.
+- B09: the mock adapter's `rate_limited` failure moves the task to the other adapter with fresh approval, the worker's heartbeat reports the limit, and the pair is eligible again after the reset.
+- B10: a reported cost above `max_cost_usd` fails the run as `budget_exhausted`. Real budget enforcement by the CLI is untested.
+- B11: the hub-side half only. Cancelling a running task makes the worker's next lease event fail, and the worker stops the sandbox and sends nothing more. A worker that loses its connection to the hub is a phase 4 test.
 
 ## Task set
 
