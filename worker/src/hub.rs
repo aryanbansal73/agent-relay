@@ -48,6 +48,31 @@ pub struct Claim {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub memory_token: Option<String>,
+    /// W3C trace context assigned by the hub at submission.
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+}
+
+impl Claim {
+    /// The trace id to put on events, only if it is a well-formed 32 hex id.
+    pub fn valid_trace_id(&self) -> Option<&str> {
+        self.trace_id.as_deref().filter(|t| is_trace_id(t))
+    }
+
+    /// The `traceparent` for the agent environment, only if well formed
+    /// (`00-<32 hex>-<16 hex>-01`); anything else is dropped, never passed on.
+    pub fn valid_traceparent(&self) -> Option<&str> {
+        let tp = self.traceparent.as_deref()?;
+        let parts: Vec<&str> = tp.split('-').collect();
+        let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        (parts.len() == 4 && parts[0] == "00" && hex(parts[1], 32) && hex(parts[2], 16) && hex(parts[3], 2)).then_some(tp)
+    }
+}
+
+fn is_trace_id(t: &str) -> bool {
+    t.len() == 32 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,11 +305,18 @@ pub struct LeaseEvents {
     pub lease_id: String,
     pub attempt_id: String,
     next_seq: u64,
+    trace_id: Option<String>,
 }
 
 impl LeaseEvents {
     pub fn new(lease_id: &str, attempt_id: &str) -> Self {
-        Self { lease_id: lease_id.into(), attempt_id: attempt_id.into(), next_seq: 1 }
+        Self { lease_id: lease_id.into(), attempt_id: attempt_id.into(), next_seq: 1, trace_id: None }
+    }
+
+    /// Send `trace_id` on every event built from here on (ignored unless 32 lowercase hex).
+    pub fn with_trace(mut self, trace_id: Option<&str>) -> Self {
+        self.trace_id = trace_id.filter(|t| is_trace_id(t)).map(String::from);
+        self
     }
 
     /// A new event body of `kind` with the common fields filled in.
@@ -297,6 +329,9 @@ impl LeaseEvents {
         m.insert("attempt_id".into(), json!(self.attempt_id));
         m.insert("seq".into(), json!(seq));
         m.insert("sent_at".into(), json!(crate::util::now_rfc3339()));
+        if let Some(t) = &self.trace_id {
+            m.insert("trace_id".into(), json!(t));
+        }
         m.insert("type".into(), json!(kind));
         m
     }
@@ -343,5 +378,35 @@ mod tests {
         assert_eq!(second["seq"], 2);
         assert_eq!(first["schema_version"], 1);
         assert_eq!(second["type"], "progress");
+        assert!(first.get("trace_id").is_none());
+    }
+
+    #[test]
+    fn events_carry_a_valid_trace_id_on_every_event() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let mut e = LeaseEvents::new("l1", "a1").with_trace(Some(id));
+        assert_eq!(e.next("renew")["trace_id"], id);
+        assert_eq!(e.next("result")["trace_id"], id);
+        let mut bad = LeaseEvents::new("l1", "a1").with_trace(Some("../etc"));
+        assert!(bad.next("renew").get("trace_id").is_none());
+    }
+
+    fn claim_with(trace_id: Option<&str>, traceparent: Option<&str>) -> Claim {
+        serde_json::from_value(json!({
+            "lease_id": "l", "attempt_id": "a", "task_id": "t", "task": {}, "plan": {},
+            "trace_id": trace_id, "traceparent": traceparent,
+        })).unwrap()
+    }
+
+    #[test]
+    fn claim_trace_fields_are_validated() {
+        let tp = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        let c = claim_with(Some("0123456789abcdef0123456789abcdef"), Some(tp));
+        assert_eq!(c.valid_trace_id(), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(c.valid_traceparent(), Some(tp));
+        let c = claim_with(Some("XYZ"), Some("00-abc-def-01\nX=1"));
+        assert_eq!(c.valid_trace_id(), None);
+        assert_eq!(c.valid_traceparent(), None);
+        assert_eq!(claim_with(None, None).valid_traceparent(), None);
     }
 }

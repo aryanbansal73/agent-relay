@@ -209,6 +209,39 @@ fn mock_result_path_through_run_once() {
 }
 
 #[test]
+fn trace_context_reaches_events_and_the_agent_environment() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), fast());
+    let tid = "0123456789abcdef0123456789abcdef";
+    let tp = format!("00-{tid}-fedcba9876543210-01");
+    let mut c = claim(s.task(&["read_inputs"], 60));
+    c["trace_id"] = json!(tid);
+    c["traceparent"] = json!(tp);
+    run(&w, c);
+    let events = s.hub.events();
+    check_events(&events, true);
+    assert!(!events.is_empty() && events.iter().all(|e| e["trace_id"] == tid), "{events:?}");
+    let specs = launcher.specs.lock().unwrap().clone();
+    assert!(specs[0].env.iter().any(|(k, v)| k == "TRACEPARENT" && *v == tp));
+}
+
+#[test]
+fn malformed_trace_context_is_dropped() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), fast());
+    let mut c = claim(s.task(&["read_inputs"], 60));
+    c["trace_id"] = json!("not-hex");
+    c["traceparent"] = json!("00-zz-yy-01");
+    run(&w, c);
+    let events = s.hub.events();
+    assert!(events.iter().all(|e| e.get("trace_id").is_none()));
+    let specs = launcher.specs.lock().unwrap().clone();
+    assert!(!specs[0].env.iter().any(|(k, _)| k == "TRACEPARENT"));
+}
+
+#[test]
 fn refused_renew_stops_the_job_and_sends_nothing_more() {
     let s = setup();
     let mut t = fast();

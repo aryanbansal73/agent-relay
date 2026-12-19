@@ -529,7 +529,7 @@ impl Worker {
     }
 
     fn run_tracked(&self, claim: Claim, started: Instant, report: &mut JobReport) {
-        let mut events = LeaseEvents::new(&claim.lease_id, &claim.attempt_id);
+        let mut events = LeaseEvents::new(&claim.lease_id, &claim.attempt_id).with_trace(claim.valid_trace_id());
         let refuse = |events: &mut LeaseEvents, report: &mut JobReport, detail: String| {
             let f = Failure::new(FailureCategory::SandboxViolation, false, detail);
             self.finish_failure(events, report, f, None);
@@ -661,6 +661,9 @@ impl Worker {
         let mut env = self.base_env(!inv.destinations.is_empty());
         if let Some(token) = &claim.memory_token {
             env.push(("RELAY_LEASE_TOKEN".into(), token.clone()));
+        }
+        if let Some(tp) = claim.valid_traceparent() {
+            env.push(("TRACEPARENT".into(), tp.to_string()));
         }
         env.extend(inv.env.iter().cloned());
         let mut ro_binds = self.sandbox_ro_binds();
