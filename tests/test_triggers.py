@@ -390,3 +390,11 @@ def test_cli_enrolls_repos_and_schedules_and_serves_the_webhook(tmp_path):
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+def test_trigger_tasks_obey_the_per_task_budget_cap(hub):
+    expensive = dict(TEMPLATE, limits=dict(TEMPLATE["limits"], max_cost_usd=1000))
+    hub.enroll("acme/costly", expensive)
+    response = hub.deliver("issues", labeled(repository={"full_name": "acme/costly"}), delivery="d-cost")
+    assert response.status_code != 201, response.text
+    assert hub.tasks() == 0

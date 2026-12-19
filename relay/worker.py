@@ -18,6 +18,14 @@ def plan(task: dict) -> dict:
     return routing.plan(task)
 
 
+def acceptable(task: dict, claimed: dict) -> bool:
+    """Whether the leased plan passes local policy. A manual task runs the owner's pick if still eligible."""
+    if task.get("mode") == "manual":
+        return claimed["worker_id"] == WORKER_ID and routing.eligible_pair(
+            task, (WORKER_ID, claimed["adapter"]), [], [], 0.0)
+    return claimed == plan(task)
+
+
 def _mock_result(adapter: str, attempt_id: str) -> dict:
     # Each adapter produces its own synthetic handoff reference for this attempt.
     identity = sha256(f"{adapter}:{attempt_id}".encode()).hexdigest()
@@ -45,7 +53,7 @@ def run_once(client: httpx.Client) -> dict | None:
         "seq": 1,
         "sent_at": datetime.now(timezone.utc).isoformat(),
     }
-    if proposed_plan["worker_id"] is None or claim["plan"] != proposed_plan:
+    if not acceptable(claim["task"], claim["plan"]):
         detail = proposed_plan["reason"]
         if proposed_plan["worker_id"] is not None:
             detail = "The lease plan differs from the worker's current local policy decision."
@@ -54,7 +62,7 @@ def run_once(client: httpx.Client) -> dict | None:
             failure={"category": "sandbox_violation", "retryable": False, "detail": detail},
         )
     else:
-        event.update(_mock_result(proposed_plan["adapter"], attempt_id))
+        event.update(_mock_result(claim["plan"]["adapter"], attempt_id))
         if claim["task"].get("pipeline") == "parser-handoff":
             try:
                 handoff_id, evidence = _handoff(client, claim)

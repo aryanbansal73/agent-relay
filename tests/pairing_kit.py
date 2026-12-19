@@ -67,7 +67,7 @@ class Device:
             "os": "linux", "sandbox": "os_native", "slots": {"total": 2, "busy": 0},
             "tools": ["git", "python"], "projects": list(projects),
             "adapters": [{"adapter": a, "version": "0.0.0-synthetic", "account_alias": alias,
-                          "egress": "provider_only", "state": "ready"} for a in adapters],
+                          "egress": "none" if a == "codex" else "provider_only", "state": "ready"} for a in adapters],
         }
         with self.client() as client:
             return client.post("/v1/workers/heartbeat", json=body)
@@ -95,10 +95,10 @@ class Device:
 
 
 class Hub:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, **app_kwargs):
         self.tmp = tmp_path
         self.clock = Clock()
-        self.app = create_app(tmp_path / "hub.sqlite", "owner", "worker", clock=self.clock)
+        self.app = create_app(tmp_path / "hub.sqlite", "owner", "worker", clock=self.clock, **app_kwargs)
         self.ctx = self.app.state.hub
         self.ca = self.ctx.devices.ca
         self.owner = TestClient(self.app, base_url="http://127.0.0.1", headers={"Authorization": "Bearer owner"})

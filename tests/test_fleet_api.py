@@ -71,7 +71,7 @@ class Hub:
             "sandbox": "os_native", "slots": {"total": 2, "busy": 0}, "tools": ["git", "python"],
             "projects": ["b09-demo", "parser-demo"],
             "adapters": [{"adapter": a, "version": "0.0.0-synthetic", "account_alias": "test",
-                          "egress": "provider_only", "state": (state or {}).get(a, "ready"),
+                          "egress": "none" if a == "codex" else "provider_only", "state": (state or {}).get(a, "ready"),
                           **({"quota": quota[a]} if a in quota else {})} for a in adapters],
         }
 
@@ -316,7 +316,7 @@ def test_v1_database_upgrades_in_place(tmp_path):
         keys = dict(db.execute("SELECT submission_key, task_id FROM tasks"))
     Store(path).close()
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
     hub = Hub(path)
     claimed = hub.plan(keys["v1-claimed"])
     assert claimed["status"] == "review" and claimed["attempts"] == 1 and claimed["events"]

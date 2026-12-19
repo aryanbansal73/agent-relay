@@ -21,8 +21,6 @@ def task():
     [
         ({"project": "different-project"}, "parser-demo"),
         ({"account_scope": "work"}, "personal"),
-        ({"mode": "manual"}, "assisted"),
-        ({"mode": "autonomous"}, "assisted"),
         ({"classification": "local_only"}, "local-only"),
         ({"required_tools": ["python", "node"]}, "node"),
         ({"allowed_adapters": ["ollama"]}, "claude-code or codex"),

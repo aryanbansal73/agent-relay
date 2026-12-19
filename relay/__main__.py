@@ -12,6 +12,7 @@ import sys
 import httpx
 import uvicorn
 
+from . import budgets, operator_cli
 from .api import SLUG, create_app, worker_token_for
 from .triggers import ensure_secret
 from .worker import run_once
@@ -83,6 +84,7 @@ def main():
     serve_parser.add_argument("--github-owner", metavar="LOGIN",
                               help="the only GitHub login whose labels and comments may trigger tasks")
     serve_parser.add_argument("--worker-url", help="worker listener URL advertised in pairing codes")
+    budgets.add_arguments(serve_parser)
     serve_parser.add_argument("--rp-id", help="WebAuthn relying party ID (the hub's hostname) for passkeys")
     serve_parser.add_argument("--origin", help="WebAuthn origin, e.g. https://relay.example.com")
     serve_parser.add_argument("--webhook-url", help="URL that receives pointer-only approval notifications")
@@ -127,6 +129,7 @@ def main():
         decision = commands.add_parser(action)
         decision.add_argument("task_id")
         decision.add_argument("digest")
+    operator_cli.add_commands(commands)
     args = parser.parse_args()
     state = args.state
     if args.command == "serve":
@@ -141,7 +144,8 @@ def main():
         app = create_app(state / "hub.sqlite", (state / "owner").read_text(),
                          (state / "worker").read_text(), rp_id=args.rp_id, origin=args.origin,
                          webhook_url=args.webhook_url, github_owner=args.github_owner,
-                         webhook_secret=ensure_secret(state / "github-webhook-secret"))
+                         webhook_secret=ensure_secret(state / "github-webhook-secret"),
+                         max_task_usd=args.max_task_usd, max_project_usd_per_day=args.max_project_usd_per_day)
         serve(args, app)
         return
 
@@ -201,6 +205,8 @@ def main():
                     if args.device_command == "approve":
                         body["device_fingerprint"] = args.device_fingerprint
                     response = client.post(f"/v1/devices/enrollments/{args.enrollment_id}/decision", json=body)
+            elif args.command in operator_cli.COMMANDS:
+                response = operator_cli.request(client, args)
             elif args.command == "reconcile":
                 if args.digest is None:
                     response = client.get(f"/v1/tasks/{args.task_id}/reconcile")

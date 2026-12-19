@@ -111,7 +111,8 @@ def test_heartbeat_freshness():
 
 
 def test_ranking_and_stable_tie_break():
-    both = [("claude-code", "provider_only", "ready"), ("codex", "provider_only", "ready")]
+    # codex reports egress none here: only claude-code and local adapters can hold the task's hard cost cap.
+    both = [("claude-code", "provider_only", "ready"), ("codex", "none", "ready")]
     fleet = live(beat("desktop-c", both, projects=["parser-demo"]),
                  beat("desktop-b", both, projects=["parser-demo"]),
                  beat("desktop-a", [both[1]], projects=["parser-demo"]))
