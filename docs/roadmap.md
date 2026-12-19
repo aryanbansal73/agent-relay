@@ -60,7 +60,7 @@ Expose the plan, selected context, cost limits, account aliases, device status, 
 - [ ] Reject out-of-budget jobs when a hard cap cannot be enforced. Distinguish measured usage from estimates.
 - [ ] Global pause blocks new jobs. Show pending stop acknowledgements separately from confirmed stops.
 - [ ] A phone approval needs a passkey, binds to the plan digest and expires. Chat replies never count as approval.
-- [ ] A review step refuses to run on the same adapter that wrote the patch.
+- [x] A review step refuses to run on the same adapter that wrote the patch (`tests/test_pipelines.py`).
 - [ ] A steering message reaches a running job and is acknowledged, or the dashboard says the adapter cannot take it.
 - [ ] A GitHub label or comment from anyone but the owner creates no task.
 - [ ] One trace shows a task across hub and workers, and the cost view separates measured from estimated spend.

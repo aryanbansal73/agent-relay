@@ -31,7 +31,7 @@ def attempts_left(row, task):
 def redispatch(store, db, row, task):
     """Re-plan with every policy check. An identical pair keeps its approval, any change needs a new one."""
     plan = json.loads(row["plan"])
-    new = store._route(db, task)
+    new = store._route(db, task, row["task_id"])
     if new == plan:
         db.execute("UPDATE tasks SET status = 'queued' WHERE task_id = ?", (row["task_id"],))
     else:
@@ -66,7 +66,7 @@ def expire_worker(store, worker_id):
         """, (worker_id,)).fetchall()
         for row in assigned:
             task = json.loads(row["task"])
-            store._assign(db, row["task_id"], task, store._route(db, task), row["version"] + 1)
+            store._assign(db, row["task_id"], task, store._route(db, task, row["task_id"]), row["version"] + 1)
         # Mark the expired leases uncertain now rather than on the next read.
         sweep(store, db)
         return {"expired_leases": running, "replanned": [r["task_id"] for r in assigned]}

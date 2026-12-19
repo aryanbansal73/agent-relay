@@ -12,7 +12,7 @@ import sys
 import httpx
 import uvicorn
 
-from . import budgets, operator_cli
+from . import budgets, operator_cli, pipelines
 from .api import SLUG, create_app, worker_token_for
 from .triggers import ensure_secret
 from .worker import run_once
@@ -130,6 +130,7 @@ def main():
         decision.add_argument("task_id")
         decision.add_argument("digest")
     operator_cli.add_commands(commands)
+    pipelines.add_commands(commands)
     args = parser.parse_args()
     state = args.state
     if args.command == "serve":
@@ -205,6 +206,8 @@ def main():
                     if args.device_command == "approve":
                         body["device_fingerprint"] = args.device_fingerprint
                     response = client.post(f"/v1/devices/enrollments/{args.enrollment_id}/decision", json=body)
+            elif args.command == "pipelines":
+                response = pipelines.request(client, args)
             elif args.command in operator_cli.COMMANDS:
                 response = operator_cli.request(client, args)
             elif args.command == "reconcile":

@@ -23,6 +23,7 @@ from .devices import Devices
 from . import budgets, modes
 from .operator_api import install_operator
 from .steering import install_steering
+from . import pipelines
 from .dashboard_api import Dashboard
 from .traces import Traces, install_traces
 from .triggers import HostGate, Triggers, install_triggers
@@ -155,6 +156,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     install_devices(app, hub, owner)
     install_operator(app, store, owner)
     install_steering(app, store, owner)
+    pipelines.install_pipelines(app, store, owner)
     dash.install(app)
     app.state.dashboard = dash
     install_traces(app, store, traces, owner)
@@ -179,7 +181,12 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
         problem = budgets.task_cap_problem(task, max_task_usd)
         if problem:
             raise HTTPException(422, problem)
-        result = store.submit(idempotency_key, task)
+        if task.get("pipeline") not in (None, pipelines.RESERVED) and not pipelines.exists(store, task["pipeline"]):
+            raise HTTPException(422, f"Unknown pipeline {task['pipeline']}: register it with POST /v1/pipelines")
+        try:
+            result = store.submit(idempotency_key, task)
+        except pipelines.Widening as exc:
+            raise HTTPException(422, str(exc)) from None
         dash.sync()
         return result
 

@@ -2,7 +2,7 @@
 
 import json
 
-from . import routing
+from . import pipelines, routing
 
 MANUAL_WAIT = {
     "worker_id": None, "adapter": None,
@@ -10,8 +10,11 @@ MANUAL_WAIT = {
 }
 
 
-def eligible(store, db, task):
+def eligible(store, db, task, task_id=None):
     """(eligible pairs as [{"worker_id", "adapter", "reason"}], why there are none or None)."""
+    task, excluded = pipelines.narrow(db, task_id, task) if task_id else (task, None)
+    if excluded:
+        return [], excluded
     pairs, why = routing.evaluate(task, store._fleet(db), store._limits(db), store._now())
     allowed = task["allowed_adapters"]
     return [{
@@ -27,7 +30,7 @@ def with_eligible(store, view):
     if view["task"].get("mode") != "manual" or view["status"] not in ("awaiting_approval", "queued"):
         return view
     with store._transaction() as db:
-        pairs, why = eligible(store, db, view["task"])
+        pairs, why = eligible(store, db, view["task"], view["task_id"])
     return dict(view, eligible=pairs, **({} if pairs else {"eligible_reason": why}))
 
 
@@ -42,7 +45,7 @@ def assign(store, task_id, digest, worker_id, adapter):
             raise ValueError("Stale plan digest")
         if current["status"] not in ("awaiting_approval", "queued"):
             raise ValueError(f"Task is {current['status']} and cannot be assigned")
-        pairs, why = eligible(store, db, current["task"])
+        pairs, why = eligible(store, db, current["task"], task_id)
         if not any((p["worker_id"], p["adapter"]) == (worker_id, adapter) for p in pairs):
             raise ValueError(f"{worker_id}/{adapter} is not eligible now: "
                              + (why or "it is not among the eligible pairs"))
