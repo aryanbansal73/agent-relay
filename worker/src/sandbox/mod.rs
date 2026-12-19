@@ -5,11 +5,36 @@
 //! - `spawn(&SandboxSpec)`           -> a `Running` job.
 //! - `Running::{stdout, stderr, interrupt, kill, try_wait, wait, denied_destinations, enforced_limits, host_pid}`.
 //! - `init_main` / `exec_main`       -> entry points wired in main.rs.
+//! - `probe_with(&Path)`             -> `probe()` with an explicit init binary (tests).
+//!
+//! Layout: `spawn` (supervisor side: runtime dir, cgroup, raw clone, id maps),
+//! `init` (PID 1: mounts, pivot_root, loopback, forwarder, privilege drop,
+//! signal forwarding), `proxy` (allowlisting egress proxy on a Unix socket),
+//! `sys` (syscall wrappers).
+//!
+//! Identity: the user namespace maps its uid/gid 0 to the host uid/gid
+//! (`host_uid`/`host_gid`, default the supervisor's). Init runs as that uid 0
+//! with capabilities over its own namespaces only. The program runs in a
+//! nested user namespace where the same host uid appears as 1000, with no
+//! capabilities, an empty bounding set and no_new_privs. Host files are thus
+//! accessed as the host uid; the supervisor must make work_dir/home_dir
+//! writable and job_dir and all bind sources readable by it.
+//!
+//! Per-job runtime directory: `$TMPDIR/relay-sandbox-<pid>-<n>-<x>/` (or /tmp)
+//! with `root/` (mount point of the new root) and `proxy.sock`. Removed on
+//! drop; dirs of dead supervisors are swept on the next spawn.
+
+mod init;
+mod proxy;
+mod spawn;
+mod sys;
 
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Destination {
@@ -120,70 +145,307 @@ pub struct EnforcedLimits {
 
 /// A running sandboxed job. Dropping it kills the whole sandbox.
 pub struct Running {
-    _private: (),
+    pid: libc::pid_t,
+    pidfd: Option<OwnedFd>,
+    reaped: AtomicBool,
+    status: Option<i32>,
+    stdout: Option<std::fs::File>,
+    stderr: Option<std::fs::File>,
+    limits: EnforcedLimits,
+    // Drop order matters: init is killed in Drop::drop first, then these go.
+    lifeline: Option<OwnedFd>,
+    proxy: Option<proxy::Proxy>,
+    _cgroup: Option<spawn::Cgroup>,
+    _runtime: spawn::RuntimeDir,
 }
 
 impl Running {
     /// The program's stdout. Call once.
     pub fn stdout(&mut self) -> Option<Box<dyn Read + Send>> {
-        unimplemented!("sandbox: stdout")
+        self.stdout.take().map(|f| Box::new(f) as Box<dyn Read + Send>)
     }
     /// The program's stderr. Call once.
     pub fn stderr(&mut self) -> Option<Box<dyn Read + Send>> {
-        unimplemented!("sandbox: stderr")
+        self.stderr.take().map(|f| Box::new(f) as Box<dyn Read + Send>)
     }
     /// Ask the program to stop gracefully (SIGINT to its process group).
     pub fn interrupt(&self) {
-        unimplemented!("sandbox: interrupt")
+        self.signal(libc::SIGINT);
     }
     /// Kill every process in the sandbox (kills PID 1; the kernel reaps the namespace).
     pub fn kill(&self) {
-        unimplemented!("sandbox: kill")
+        self.signal(libc::SIGKILL);
+    }
+    fn signal(&self, sig: libc::c_int) {
+        match &self.pidfd {
+            Some(fd) => {
+                let _ = sys::pidfd_signal(fd.as_raw_fd(), sig);
+            }
+            None if !self.reaped.load(Ordering::SeqCst) => {
+                // SAFETY: pid is our unreaped child (checked above), so it is not recycled.
+                unsafe { libc::kill(self.pid, sig) };
+            }
+            None => {}
+        }
     }
     /// Some(exit code) once the sandbox has exited. Signals map to 128 + signo.
     pub fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        unimplemented!("sandbox: try_wait")
+        if let Some(s) = self.status {
+            return Ok(Some(s));
+        }
+        let mut st = 0;
+        // SAFETY: non-blocking wait for our own child.
+        let r = sys::cvt(unsafe { libc::waitpid(self.pid, &mut st, libc::WNOHANG) })?;
+        if r == 0 {
+            return Ok(None);
+        }
+        self.reaped.store(true, Ordering::SeqCst);
+        let code = if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) };
+        self.status = Some(code);
+        Ok(Some(code))
     }
     /// Wait up to `timeout`; None if still running.
     pub fn wait_timeout(&mut self, timeout: Duration) -> std::io::Result<Option<i32>> {
-        let _ = timeout;
-        unimplemented!("sandbox: wait_timeout")
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(code) = self.try_wait()? {
+                return Ok(Some(code));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let slice = left.min(Duration::from_millis(200));
+            match &self.pidfd {
+                Some(fd) => {
+                    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    // SAFETY: p is a valid pollfd; a pidfd becomes readable when the process exits.
+                    unsafe { libc::poll(&mut p, 1, slice.as_millis().max(1) as i32) };
+                }
+                None => std::thread::sleep(slice.min(Duration::from_millis(20))),
+            }
+        }
     }
     /// Destinations the egress proxy refused so far, as "host:port".
     pub fn denied_destinations(&self) -> Vec<String> {
-        unimplemented!("sandbox: denied_destinations")
+        self.proxy.as_ref().map(|p| p.denied()).unwrap_or_default()
     }
     pub fn enforced_limits(&self) -> EnforcedLimits {
-        unimplemented!("sandbox: enforced_limits")
+        self.limits.clone()
     }
     /// Host PID of the sandbox's PID 1.
     pub fn host_pid(&self) -> i32 {
-        unimplemented!("sandbox: host_pid")
+        self.pid
     }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if self.status.is_none() {
+            self.kill();
+            let mut st = 0;
+            // SAFETY: blocking wait for our own child, which was just sent SIGKILL.
+            unsafe { libc::waitpid(self.pid, &mut st, 0) };
+            self.reaped.store(true, Ordering::SeqCst);
+        }
+        self.lifeline.take();
+        if let Some(mut p) = self.proxy.take() {
+            p.stop();
+        }
+    }
+}
+
+const PROXY_URL: &str = "http://127.0.0.1:3128";
+
+/// Turn `Limits` into rlimits for the program (clamped to our own hard limits)
+/// plus the human-readable list of what is enforced. RLIMIT_NPROC is skipped
+/// when the sandbox maps to host uid 0, because the kernel exempts root from it.
+fn plan_limits(l: &Limits, cgroup_pids: bool, host_uid: u32) -> (Vec<(u32, u64)>, Vec<String>) {
+    let mut rl = Vec::new();
+    let mut names = Vec::new();
+    if let (true, Some(n)) = (cgroup_pids, l.max_procs) {
+        names.push(format!("cgroup:pids.max={n}"));
+    }
+    let wanted = [
+        (libc::RLIMIT_AS, "as", l.memory_bytes),
+        (libc::RLIMIT_NPROC, "nproc", if cgroup_pids || host_uid == 0 { None } else { l.max_procs }),
+        (libc::RLIMIT_FSIZE, "fsize", l.file_size_bytes),
+        (libc::RLIMIT_CPU, "cpu", l.cpu_seconds),
+        (libc::RLIMIT_NOFILE, "nofile", l.open_files),
+    ];
+    for (res, name, v) in wanted {
+        let Some(v) = v else { continue };
+        // SAFETY: getrlimit writes into a valid rlimit struct.
+        let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        #[allow(clippy::unnecessary_cast)] // rlim_t and the resource type differ between libcs
+        let hard = if unsafe { libc::getrlimit(res, &mut cur) } == 0 { cur.rlim_max as u64 } else { u64::MAX };
+        let v = v.min(hard);
+        #[allow(clippy::unnecessary_cast)]
+        rl.push((res as u32, v));
+        names.push(format!("rlimit:{name}={v}"));
+    }
+    (rl, names)
+}
+
+fn canonical(p: &Path, what: &str) -> Result<PathBuf, SandboxError> {
+    p.canonicalize().map_err(|e| SandboxError::Setup(format!("{what} {}: {e}", p.display())))
 }
 
 /// Check that this host can build the sandbox (user, mount, pid and net namespaces).
 pub fn probe() -> Result<(), SandboxError> {
-    Err(SandboxError::Unsupported("not implemented yet".into()))
+    probe_with(&std::env::current_exe()?)
+}
+
+/// `probe()` with an explicit init binary (the `relay-worker` executable).
+/// Spawns `true` in a minimal sandbox with egress allowed to nothing, so user,
+/// mount, PID and network namespaces, the mounts, loopback and the forwarder
+/// are all exercised.
+pub fn probe_with(init_exe: &Path) -> Result<(), SandboxError> {
+    let program = ["/bin/true", "/usr/bin/true"].into_iter().find(|p| Path::new(p).exists())
+        .ok_or_else(|| SandboxError::Setup("probe needs /bin/true or /usr/bin/true on the host".into()))?;
+    let dir = spawn::RuntimeDir::create(None)?;
+    let (work, job) = (dir.path.join("work"), dir.path.join("job"));
+    std::fs::create_dir(&work)?;
+    std::fs::create_dir(&job)?;
+    let spec = SandboxSpec {
+        work_dir: work.clone(),
+        job_dir: job.clone(),
+        home_dir: None,
+        ro_binds: ["/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin"].iter().map(|p| (PathBuf::from(p), PathBuf::from(p))).collect(),
+        argv: vec![program.to_string()],
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        cwd: None,
+        egress: Egress::Allow(Vec::new()),
+        limits: Limits { max_procs: Some(64), ..Limits::default() },
+        host_uid: None,
+        host_gid: None,
+        init_exe: Some(init_exe.to_path_buf()),
+    };
+    let result = (|| {
+        let mut job = spawn(&spec)?;
+        match job.wait_timeout(Duration::from_secs(20))? {
+            Some(0) => Ok(()),
+            Some(code) => {
+                let mut err = String::new();
+                if let Some(mut e) = job.stderr() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                Err(SandboxError::Setup(format!("probe program exited with {code}: {}", err.trim())))
+            }
+            None => Err(SandboxError::Setup("probe program did not finish within 20 seconds".into())),
+        }
+    })();
+    let _ = std::fs::remove_dir(&work);
+    let _ = std::fs::remove_dir(&job);
+    result
 }
 
 pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
-    let _ = spec;
-    Err(SandboxError::Unsupported("not implemented yet".into()))
+    if spec.argv.is_empty() {
+        return Err(SandboxError::Setup("argv is empty".into()));
+    }
+    // SAFETY: geteuid/getegid have no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let uid = spec.host_uid.unwrap_or(euid);
+    let gid = spec.host_gid.unwrap_or(egid);
+    if euid != 0 && (uid != euid || gid != egid) {
+        return Err(SandboxError::Setup(format!("host_uid/host_gid {uid}/{gid} need a root supervisor (running as {euid}/{egid})")));
+    }
+    let owner = (euid == 0 && (uid, gid) != (0, 0)).then_some((uid, gid));
+    let init_exe = match &spec.init_exe {
+        Some(p) => canonical(p, "init_exe")?,
+        None => std::env::current_exe()?,
+    };
+    let mut inner = spec.clone();
+    inner.work_dir = canonical(&spec.work_dir, "work_dir")?;
+    inner.job_dir = canonical(&spec.job_dir, "job_dir")?;
+    inner.home_dir = spec.home_dir.as_deref().map(|h| canonical(h, "home_dir")).transpose()?;
+    if let Egress::Allow(_) = spec.egress {
+        for (k, v) in [("HTTP_PROXY", PROXY_URL), ("HTTPS_PROXY", PROXY_URL), ("http_proxy", PROXY_URL), ("https_proxy", PROXY_URL), ("NO_PROXY", ""), ("no_proxy", "")] {
+            if !inner.env.iter().any(|(e, _)| e == k) {
+                inner.env.push((k.into(), v.into()));
+            }
+        }
+    }
+    let runtime = spawn::RuntimeDir::create(owner)?;
+    let proxy = match &spec.egress {
+        Egress::None => None,
+        Egress::Allow(list) => Some(proxy::Proxy::start(&runtime.socket(), list.clone(), owner)?),
+    };
+    let cgroup = spec.limits.max_procs.and_then(spawn::Cgroup::try_create);
+    let mut names = Vec::new();
+    let root = runtime.root();
+    let proxy_socket = proxy.as_ref().map(|_| runtime.socket());
+    let launched = spawn::launch(&init_exe, uid, gid, cgroup.as_ref(), |cgroup_used| {
+        let (rlimits, n) = plan_limits(&spec.limits, cgroup_used, uid);
+        names = n;
+        init::InitConfig { spec: inner, root, proxy_socket, rlimits }
+    })?;
+    Ok(Running {
+        pid: launched.pid,
+        pidfd: launched.pidfd,
+        reaped: AtomicBool::new(false),
+        status: None,
+        stdout: Some(launched.stdout.into()),
+        stderr: Some(launched.stderr.into()),
+        limits: EnforcedLimits { mechanisms: names },
+        lifeline: Some(launched.lifeline),
+        proxy,
+        _cgroup: if launched.cgroup_used { cgroup } else { None },
+        _runtime: runtime,
+    })
 }
 
 /// Entry point for `relay-worker __sandbox-init`.
 pub fn init_main(args: &[String]) -> u8 {
-    let _ = args;
-    eprintln!("sandbox init not implemented");
-    1
+    init::main(args)
 }
 
 /// Entry point for `relay-worker sandbox-exec --spec FILE`: run the spec, copy the
 /// program's stdout/stderr through, print denied destinations to stderr as
 /// `relay-sandbox: denied host:port`, exit with the program's code.
+/// Sandbox setup failures exit 125.
 pub fn exec_main(args: &[String]) -> u8 {
-    let _ = args;
-    eprintln!("sandbox-exec not implemented");
-    1
+    let path = match args {
+        [flag, file] if flag == "--spec" => file,
+        _ => {
+            eprintln!("usage: relay-worker sandbox-exec --spec FILE");
+            return 2;
+        }
+    };
+    let spec: SandboxSpec = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("relay-sandbox: cannot read spec {path}: {e}");
+            return 2;
+        }
+    };
+    let mut job = match spawn(&spec) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("relay-sandbox: {e}");
+            return 125;
+        }
+    };
+    let copy = |r: Option<Box<dyn Read + Send>>, out: fn() -> Box<dyn std::io::Write + Send>| {
+        r.map(|mut r| std::thread::spawn(move || { let _ = std::io::copy(&mut r, &mut out()); }))
+    };
+    let threads = [copy(job.stdout(), || Box::new(std::io::stdout())), copy(job.stderr(), || Box::new(std::io::stderr()))];
+    let code = loop {
+        match job.wait_timeout(Duration::from_secs(3600)) {
+            Ok(Some(c)) => break c,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("relay-sandbox: wait: {e}");
+                break 125;
+            }
+        }
+    };
+    for t in threads.into_iter().flatten() {
+        let _ = t.join();
+    }
+    for d in job.denied_destinations() {
+        eprintln!("relay-sandbox: denied {d}");
+    }
+    code.clamp(0, 255) as u8
 }
