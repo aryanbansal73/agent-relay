@@ -21,6 +21,8 @@ from .memory_api import install_memory
 from .ca import CA
 from .device_api import HubContext, install_devices, refuse_device_ids_locally
 from .devices import Devices
+from . import budgets, modes
+from .operator_api import install_operator
 
 
 def schema(name):
@@ -72,11 +74,15 @@ def worker_token_for(master: str, worker_id: str) -> str:
     return f"rw1:{worker_id}:{mac}"
 
 
-def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None):
+def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None,
+               max_task_usd=budgets.DEFAULT_MAX_TASK_USD,
+               max_project_usd_per_day=budgets.DEFAULT_MAX_PROJECT_USD_PER_DAY):
     """The owner listener app. app.state.hub holds what relay.device_api.create_worker_app needs."""
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
-    store = Store(path, clock=clock, routed=True)
+    max_task_usd = budgets.check_amount(max_task_usd, "max_task_usd")
+    store = Store(path, clock=clock, routed=True,
+                  max_project_usd_per_day=budgets.check_amount(max_project_usd_per_day, "max_project_usd_per_day"))
     devices = Devices(str(path) + ".devices.sqlite", CA(ca_dir or Path(path).parent / "ca"), clock=clock)
     memory_path = Path(str(path) + ".memory.sqlite")
     bootstrap = not memory_path.exists()
@@ -137,6 +143,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     app.state.hub = hub
     issue_token = install_memory(app, store, memory, owner, key=hub.memory_key)
     install_devices(app, hub, owner)
+    install_operator(app, store, owner)
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):
@@ -153,6 +160,9 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     @app.post("/v1/tasks", dependencies=owner)
     def submit(task: dict, idempotency_key: str = Header(pattern=r"^[\w.-]{1,128}$")):
         validate(TASK, task)
+        problem = budgets.task_cap_problem(task, max_task_usd)
+        if problem:
+            raise HTTPException(422, problem)
         return store.submit(idempotency_key, task)
 
     @app.get("/v1/limits", dependencies=owner)
@@ -165,7 +175,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
 
     @app.get("/v1/tasks/{task_id}/plan", dependencies=owner)
     def inspect(task_id: str):
-        return store.get(task_id)
+        return modes.with_eligible(store, store.get(task_id))
 
     @app.post("/v1/tasks/{task_id}/decisions", dependencies=owner)
     def decide(task_id: str, body: Decision):

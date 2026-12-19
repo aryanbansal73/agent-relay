@@ -12,6 +12,7 @@ import sys
 import httpx
 import uvicorn
 
+from . import budgets, operator_cli
 from .api import SLUG, create_app, worker_token_for
 from .worker import run_once
 
@@ -80,6 +81,7 @@ def main():
                               metavar="HOST:PORT", help=f"start the mutual TLS worker listener "
                                                         f"(default {DEFAULT_WORKER_LISTEN})")
     serve_parser.add_argument("--worker-url", help="worker listener URL advertised in pairing codes")
+    budgets.add_arguments(serve_parser)
     commands.add_parser("pair").add_argument("worker_id")
     devices = commands.add_parser("devices")
     device_commands = devices.add_subparsers(dest="device_command")
@@ -109,6 +111,7 @@ def main():
         decision = commands.add_parser(action)
         decision.add_argument("task_id")
         decision.add_argument("digest")
+    operator_cli.add_commands(commands)
     args = parser.parse_args()
     state = args.state
     if args.command == "serve":
@@ -121,7 +124,8 @@ def main():
             except FileExistsError:
                 pass
         app = create_app(state / "hub.sqlite", (state / "owner").read_text(),
-                         (state / "worker").read_text())
+                         (state / "worker").read_text(), max_task_usd=args.max_task_usd,
+                         max_project_usd_per_day=args.max_project_usd_per_day)
         serve(args, app)
         return
 
@@ -162,6 +166,8 @@ def main():
                     if args.device_command == "approve":
                         body["device_fingerprint"] = args.device_fingerprint
                     response = client.post(f"/v1/devices/enrollments/{args.enrollment_id}/decision", json=body)
+            elif args.command in operator_cli.COMMANDS:
+                response = operator_cli.request(client, args)
             elif args.command == "reconcile":
                 if args.digest is None:
                     response = client.get(f"/v1/tasks/{args.task_id}/reconcile")

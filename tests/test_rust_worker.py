@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 import rust_e2e as e2e
+from relay import routing as ROUTING
 from rust_e2e import Hub, Worker, mock, task
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the worker sandbox is Linux only")
@@ -375,24 +376,15 @@ def test_p3_fake_claude_returns_a_patch_and_test_evidence_and_a_second_agent_rev
     e2e.git(repo, "commit", "-q", "-m", "Apply the patch from " + event["attempt_id"])
     patched = e2e.git(repo, "rev-parse", "HEAD")
 
-    # A second agent, on another adapter, reviews that repository state.
+    # A second agent on codex cannot review it through the hub: since phase 5 only adapters that enforce a
+    # hard cost cap (claude-code, local and mock adapters) receive tasks, and `codex exec` has no spend limit.
     review = task(base_commit=patched, objective="Review the parser patch in the last commit [scenario:review]",
                   allowed_adapters=["codex"], allowed_actions=["read_inputs", "run_scoped_tests", "review_patch"])
     current = hub.submit(review, "p3-review")
-    assert current["plan"]["adapter"] == "codex"
-    hub.approve(current)
-    worker.run_once()
-    reviewed = hub.plan(current["task_id"])
-    verdict = result_event(reviewed)
-    assert reviewed["status"] == "review", reviewed["events"]
-    assert verdict["result"]["outcome"] == "review"
-    assert verdict["progress"].startswith(f"Review of {patched[:7]}") and ": approve." in verdict["progress"]
-    assert "The scoped tests pass." in verdict["progress"]
-    assert verdict["usage"] == {"source": "client_estimate", "input_tokens": 2048, "output_tokens": 256}
-    review_log = [a for a in hub.artifacts(current["task_id"]) if a["kind"] == "test_log"]
-    assert len(review_log) == 1 and "patch" not in {a["kind"] for a in hub.artifacts(current["task_id"])}
-    assert_secret_absent(codex_secret, hub, json.dumps(reviewed), worker.last_stderr,
-                         paths=[worker.job_dir(verdict["attempt_id"]) / "job"])
+    assert current["plan"]["worker_id"] == "local-mock", current["plan"]  # never the real worker's codex
+    pairs, _ = ROUTING.evaluate(review, [(worker.probe(), time.time())], [], time.time())
+    assert not [w for w, e in pairs if w["worker_id"] == "desktop-a"], pairs
+    assert_secret_absent(codex_secret, hub, json.dumps(current))
 
 
 def test_p3_escape_attempts_fail_inside_and_the_job_is_a_sandbox_violation(

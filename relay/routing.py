@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 
+from . import budgets
+
 HEARTBEAT_TTL = 30
 MOCK_WORKER = {
     "worker_id": "local-mock", "sandbox": "none", "slots": None,
@@ -39,8 +41,6 @@ def _mock(worker):
 def _task_check(task):
     if task.get("account_scope", ACCOUNT_SCOPE) != ACCOUNT_SCOPE:
         return f"This project permits only the {ACCOUNT_SCOPE} account scope."
-    if task.get("mode") != "assisted":
-        return "Prototype supports only assisted routing."
     if task.get("pipeline") == "parser-handoff":
         if task.get("classification") != "restricted" or task.get("base_commit") != HANDOFF_COMMIT:
             return "Handoffs require the restricted demo scope and the bundled B01 revision."
@@ -77,6 +77,12 @@ def _egress_problem(task, worker, entry):
     elif classification not in ("standard", "restricted") or egress not in ("provider_only", "none"):
         return 5, f"{name} reports egress {egress}, which {classification} tasks do not allow"
     return None
+
+
+def _budget_problem(task, worker, entry):
+    """Check 6: the pair must be able to hold the task's cost limit as a hard cap."""
+    problem = budgets.cap_problem(task, worker, entry)
+    return (6, problem) if problem else None
 
 
 def evaluate(task, fleet, limits, now):
@@ -120,14 +126,15 @@ def evaluate(task, fleet, limits, now):
 
     eligible, later = [], {}
     for worker, entry in ready:
-        problem = _egress_problem(task, worker, entry)
+        problem = _egress_problem(task, worker, entry) or _budget_problem(task, worker, entry)
         if problem:
             later.setdefault(problem[0], []).append(problem[1])
         else:
             eligible.append((worker, entry))
     if not eligible:
         stage = min(later)
-        reason = ("No sandboxed worker is available: " if stage == 4 else "No pair meets the egress policy: ")
+        reason = {4: "No sandboxed worker is available: ", 6: "No pair can enforce the task's hard budget cap: "
+                  }.get(stage, "No pair meets the egress policy: ")
         reason += "; ".join(dict.fromkeys(later[stage])) + "."
         if timed:
             reason += " Also " + "; ".join(timed) + "."

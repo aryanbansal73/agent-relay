@@ -10,6 +10,8 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import control
+
 # Actions whose effects stay inside the discarded sandbox. propose_handoff writes project memory.
 SAFE_ACTIONS = frozenset({"read_inputs", "edit_sandbox", "run_scoped_tests", "return_patch", "review_patch"})
 
@@ -38,6 +40,7 @@ def redispatch(store, db, row, task):
 
 def sweep(store, db):
     """Turn expired running leases uncertain, then reassign the safe ones that have attempts left."""
+    control.confirm_expired(db, store._now())  # an expired lease confirms a pending stop first
     rows = db.execute("""
         SELECT * FROM tasks WHERE status IN ('running', 'uncertain') AND expires <= ? ORDER BY rowid
     """, (store._now(),)).fetchall()
