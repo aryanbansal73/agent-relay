@@ -21,6 +21,8 @@ pub struct Behavior {
     pub claim: Option<Value>,
     /// Answer renew events with 409 "Lease no longer active".
     pub refuse_renew: bool,
+    /// Unreachable: read each request, then close the connection unanswered.
+    pub down: bool,
 }
 
 pub struct FakeHub {
@@ -64,6 +66,9 @@ impl FakeHub {
                     let _ = reader.read_exact(&mut body);
                     let raw_body = String::from_utf8_lossy(&body).into_owned();
                     let parsed: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                    if beh.lock().unwrap().down {
+                        return;
+                    }
                     reqs.lock().unwrap().push(Request { path: path.clone(), auth, raw_body, body: parsed.clone() });
                     let (status, answer) = route(&path, &parsed, &beh);
                     let text = answer.to_string();
