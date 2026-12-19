@@ -60,6 +60,7 @@ class Decision(BaseModel):
 class Claim(BaseModel):
     model_config = ConfigDict(extra="forbid")
     worker_id: str = Field(pattern=SLUG)
+    task_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class Upload(BaseModel):
@@ -232,7 +233,9 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     def claim(body: Claim, who: str = Depends(worker_identity)):
         same_worker(who, body.worker_id)
         refuse_device_ids_locally(hub, body.worker_id)
-        lease = store.claim(body.worker_id)
+        if bool(body.task_id) != who.startswith("mac-cli-"):
+            raise HTTPException(422, "Only native CLI workers must claim one specific task")
+        lease = store.claim(body.worker_id, task_id=body.task_id)
         if lease and lease["task"].get("pipeline") == "parser-handoff":
             lease["memory_token"] = issue_token(lease["lease_id"])
         return lease

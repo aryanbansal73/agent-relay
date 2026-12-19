@@ -167,6 +167,8 @@ def create_worker_app(hub: HubContext):
     def heartbeat(request: Request, body: dict):
         validate(HEARTBEAT, body)
         identity = same_device(request, body["worker_id"])
+        if body["worker_id"].startswith("mac-cli-"):
+            raise HTTPException(403, "Reserved for native subscription runs")
         if body["worker_id"] == MOCK_WORKER["worker_id"]:
             raise HTTPException(422, "local-mock is reserved for the built-in mock worker")
         # Record the expiry of the certificate this request used, not what the body claims.
@@ -177,6 +179,8 @@ def create_worker_app(hub: HubContext):
     @inner.post("/v1/leases/claim")
     def claim(request: Request, body: Claim):
         same_device(request, body.worker_id)
+        if body.worker_id.startswith("mac-cli-") or body.task_id is not None:
+            raise HTTPException(403, "Native claims are local only")
         lease = store.claim(body.worker_id)
         if lease:
             devices.record_lease(lease["lease_id"], body.worker_id)

@@ -30,7 +30,7 @@
           "adapter": {"type": "string"},
           "version": {"type": "string"},
           "account_alias": {"type": "string"},
-          "egress": {"enum": ["provider_only", "none"]},
+          "egress": {"enum": ["provider_only", "none", "native_cli"]},
           "state": {"enum": ["ready", "rate_limited", "auth_failed", "disabled"]},
           "quota": {
             "type": "object",

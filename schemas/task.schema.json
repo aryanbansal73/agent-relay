@@ -42,14 +42,30 @@
     "limits": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["max_attempts", "wall_seconds", "max_cost_usd"],
+      "required": ["max_attempts", "wall_seconds"],
+      "oneOf": [{"required": ["max_cost_usd"]}, {"required": ["subscription_invocations"]}],
       "properties": {
         "max_attempts": {"type": "integer", "minimum": 1, "maximum": 10},
         "wall_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "subscription_invocations": {"const": 1},
         "max_cost_usd": {"type": "number", "minimum": 0}
       }
     }
   },
+  "allOf": [{
+    "if": {"properties": {"limits": {"required": ["subscription_invocations"]}}},
+    "then": {
+      "properties": {
+        "mode": {"const": "assisted"},
+        "classification": {"const": "standard"},
+        "project": {"const": "macos-reports"},
+        "allowed_actions": {"const": ["read_inputs"]},
+        "allowed_adapters": {"enum": [["chatgpt-cli"], ["claude-pro-cli"]]},
+        "limits": {"properties": {"max_attempts": {"const": 1}}}
+      },
+      "not": {"anyOf": [{"required": ["trigger"]}, {"required": ["pipeline"]}, {"required": ["inputs"]}]}
+    }
+  }],
   "$defs": {
     "slug": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"}
   }
