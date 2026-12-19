@@ -194,7 +194,7 @@ class Approvals:
             if found is None or found["expires"] < self._now():
                 raise PasskeyError("Unknown or expired nonce")
             c.execute("DELETE FROM approval_nonces WHERE nonce = ?", (nonce,))
-        credential = self.passkeys.verify_assertion(challenge_for(request_id, row["digest"], nonce), **assertion)
+        credential = self.passkeys.verify_assertion(challenge_for(request_id, row["digest"], nonce, decision), **assertion)
         # The store refuses a stale digest, so a plan that changed between the checks still fails.
         result = self.store.decide(row["task_id"], row["digest"], decision)
         with self.db.tx() as c:

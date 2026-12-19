@@ -19,7 +19,7 @@ function row(label, value) {
 async function decide(info, decision) {
   banner.textContent = "Waiting for your passkey...";
   const challenge = new Uint8Array(await crypto.subtle.digest("SHA-256",
-    new TextEncoder().encode(info.request_id + info.digest + info.nonce)));
+    new TextEncoder().encode(info.request_id + info.digest + info.nonce + decision)));
   const cred = await navigator.credentials.get({ publicKey: { challenge, rpId: info.rp_id, userVerification: "required",
     timeout: 120000, allowCredentials: info.credential_ids.map((id) => ({ type: "public-key", id: b64u.dec(id) })) } });
   const res = await fetch(`/v1/approvals/${requestId}`, { method: "POST", headers: { "Content-Type": "application/json" },

@@ -300,7 +300,7 @@ class Phone:
             return info
         info = info.json()
         nonce = nonce or info["nonce"]
-        challenge = challenge_for(request_id, info["digest"], info["nonce"])
+        challenge = challenge_for(request_id, info["digest"], info["nonce"], decision)
         body = self.authenticator.assert_(challenge, **kwargs)
         return self.http.post(f"/v1/approvals/{request_id}", json={"nonce": nonce, "decision": decision, **body})
 
@@ -401,7 +401,7 @@ def test_assertion_signed_over_wrong_challenge_is_refused(hub):
     task = submit(hub)
     request = phone.request(task["task_id"])
     info = phone.http.get(f"/v1/approvals/{request['request_id']}").json()
-    wrong = phone.authenticator.assert_(challenge_for(request["request_id"], "sha256:other", info["nonce"]))
+    wrong = phone.authenticator.assert_(challenge_for(request["request_id"], "sha256:other", info["nonce"], "approve"))
     response = phone.http.post(f"/v1/approvals/{request['request_id']}", json={"nonce": info["nonce"], "decision": "approve", **wrong})
     assert response.status_code == 403 and "Challenge" in response.json()["detail"]
 
@@ -411,7 +411,7 @@ def test_nonce_is_single_use_and_unknown_nonce_refused(hub):
     task = submit(hub)
     request = phone.request(task["task_id"])
     info = phone.http.get(f"/v1/approvals/{request['request_id']}").json()
-    challenge = challenge_for(request["request_id"], info["digest"], info["nonce"])
+    challenge = challenge_for(request["request_id"], info["digest"], info["nonce"], "approve")
     body = {"nonce": info["nonce"], "decision": "approve", **phone.authenticator.assert_(challenge, flip=True)}
     assert phone.http.post(f"/v1/approvals/{request['request_id']}", json=body).status_code == 403
     good = {"nonce": info["nonce"], "decision": "approve", **phone.authenticator.assert_(challenge)}
@@ -436,7 +436,7 @@ def test_changed_plan_invalidates_request(hub):
     info = phone.http.get(f"/v1/approvals/{request['request_id']}").json()
     store = hub.state.hub.store
     store.replan(task["task_id"], dict(task["plan"], reason="A different plan"))
-    challenge = challenge_for(request["request_id"], info["digest"], info["nonce"])
+    challenge = challenge_for(request["request_id"], info["digest"], info["nonce"], "approve")
     body = {"nonce": info["nonce"], "decision": "approve", **phone.authenticator.assert_(challenge)}
     response = phone.http.post(f"/v1/approvals/{request['request_id']}", json=body)
     assert response.status_code == 409 and "plan changed" in response.json()["detail"]
@@ -493,3 +493,15 @@ def test_dashboard_task_list(hub):
     task = submit(hub)
     rows = bearer(hub).get("/v1/dashboard/tasks").json()
     assert rows[0]["task_id"] == task["task_id"] and rows[0]["event_count"] == 0 and "events" not in rows[0]
+
+
+def test_phone_signature_is_bound_to_decision(hub):
+    phone = Phone(hub)
+    task = submit(hub)
+    request_id = phone.request(task["task_id"])["request_id"]
+    path = f"/v1/approvals/{request_id}"
+    info = phone.http.get(path).json()
+    challenge = challenge_for(request_id, info["digest"], info["nonce"], "reject")
+    body = {"nonce": info["nonce"], "decision": "approve", **phone.authenticator.assert_(challenge)}
+    assert phone.http.post(path, json=body).status_code == 403
+    assert hub.state.hub.store.get(task["task_id"])["status"] == "awaiting_approval"

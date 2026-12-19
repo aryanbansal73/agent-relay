@@ -92,9 +92,9 @@ def cbor_decode(data: bytes, offset=0, depth=0):
     raise PasskeyError("Unsupported CBOR item")
 
 
-def challenge_for(request_id: str, digest: str, nonce: str) -> bytes:
-    """SHA-256(request_id || digest || nonce): what the passkey signs over for an approval."""
-    return hashlib.sha256((request_id + digest + nonce).encode()).digest()
+def challenge_for(request_id: str, digest: str, nonce: str, decision: str) -> bytes:
+    """SHA-256(request_id || digest || nonce || decision): what the passkey signs over for an approval."""
+    return hashlib.sha256((request_id + digest + nonce + decision).encode()).digest()
 
 
 def _public_key(x: bytes, y: bytes):
