@@ -15,6 +15,8 @@ WAIT = dict(worker_id=None, adapter=None, reason="no eligible worker")
 
 def result(lease):
     body = json.loads((EXAMPLES / "lease-event.json").read_text())
+    # Since phase 3 a patch_digest must name a patch uploaded on the attempt; these leases upload none.
+    body["result"] = {k: v for k, v in body["result"].items() if k != "patch_digest"}
     return dict(body, lease_id=lease["lease_id"], attempt_id=lease["attempt_id"])
 
 

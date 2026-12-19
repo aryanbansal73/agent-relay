@@ -1,6 +1,7 @@
 """Loopback HTTP boundary for the synthetic, single-owner prototype."""
 from contextlib import asynccontextmanager
 import json
+import re
 import secrets
 from pathlib import Path
 from typing import Literal
@@ -11,8 +12,9 @@ from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .store import Store
-from .worker import plan, PROJECTS, MOCK_ADAPTERS
+from .routing import MOCK_WORKER
+from .store import Store, WorkerRefused
+from .worker import PROJECTS, MOCK_ADAPTERS
 from .memory import Memory
 from .memory_api import install_memory
 
@@ -24,6 +26,9 @@ def schema(name):
 
 TASK = schema("task")
 EVENT = schema("lease-event")
+HEARTBEAT = schema("worker-capabilities")
+SLUG = r"^[a-z0-9][a-z0-9._-]{0,63}$"
+MAX_ARTIFACT_BYTES = 1_000_000
 
 
 def validate(validator, payload):
@@ -44,13 +49,19 @@ class Decision(BaseModel):
 
 class Claim(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    worker_id: Literal["local-mock"]
+    worker_id: str = Field(pattern=SLUG)
 
 
-def create_app(path, owner_token: str, worker_token: str):
+class Upload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["patch", "test_log", "report"]
+    content: str
+
+
+def create_app(path, owner_token: str, worker_token: str, *, clock=None):
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
-    store = Store(path)
+    store = Store(path, clock=clock, routed=True)
     memory_path = Path(str(path) + ".memory.sqlite")
     bootstrap = not memory_path.exists()
     memory = Memory(memory_path)
@@ -87,6 +98,10 @@ def create_app(path, owner_token: str, worker_token: str):
     async def missing(request, exc):
         return JSONResponse({"detail": "Resource not found"}, status_code=404)
 
+    @app.exception_handler(WorkerRefused)
+    async def refused(request, exc):
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+
     @app.exception_handler(ValueError)
     async def conflict(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=409)
@@ -94,7 +109,7 @@ def create_app(path, owner_token: str, worker_token: str):
     @app.post("/v1/tasks", dependencies=owner)
     def submit(task: dict, idempotency_key: str = Header(pattern=r"^[\w.-]{1,128}$")):
         validate(TASK, task)
-        return store.submit(idempotency_key, task, plan(task))
+        return store.submit(idempotency_key, task)
 
     @app.get("/v1/tasks/{task_id}/plan", dependencies=owner)
     def inspect(task_id: str):
@@ -103,6 +118,23 @@ def create_app(path, owner_token: str, worker_token: str):
     @app.post("/v1/tasks/{task_id}/decisions", dependencies=owner)
     def decide(task_id: str, body: Decision):
         return store.decide(task_id, body.digest, body.decision)
+
+    @app.get("/v1/tasks/{task_id}/artifacts", dependencies=owner)
+    def artifacts(task_id: str):
+        return store.artifacts(task_id)
+
+    @app.get("/v1/tasks/{task_id}/artifacts/{digest}", dependencies=owner)
+    def artifact(task_id: str, digest: str):
+        return store.artifact(task_id, digest)
+
+    @app.post("/v1/workers/heartbeat", dependencies=worker)
+    def heartbeat(body: dict):
+        validate(HEARTBEAT, body)
+        if not re.fullmatch(SLUG, body["worker_id"]):
+            raise HTTPException(422, "worker_id must be a slug")
+        if body["worker_id"] == MOCK_WORKER["worker_id"]:
+            raise HTTPException(422, "local-mock is reserved for the built-in mock worker")
+        return {"accepted": True, "limits": store.heartbeat(body)}
 
     @app.post("/v1/leases/claim", dependencies=worker)
     def claim(body: Claim):
@@ -117,5 +149,15 @@ def create_app(path, owner_token: str, worker_token: str):
         if body["lease_id"] != lease_id:
             raise HTTPException(409, "Lease ID mismatch")
         return store.event(lease_id, body)
+
+    @app.post("/v1/leases/{lease_id}/artifacts", dependencies=worker)
+    def upload(lease_id: str, body: Upload):
+        try:
+            size = len(body.content.encode())
+        except UnicodeEncodeError:
+            raise HTTPException(422, "Artifact content must be valid UTF-8 text") from None
+        if size > MAX_ARTIFACT_BYTES:
+            raise HTTPException(413, f"Artifacts are limited to {MAX_ARTIFACT_BYTES} bytes")
+        return store.upload(lease_id, body.kind, body.content)
 
     return app

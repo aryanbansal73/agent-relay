@@ -5,49 +5,17 @@ from hashlib import sha256
 
 import httpx
 
-
-WORKER_ID = "local-mock"
-PROJECTS = ("parser-demo", "parser-alt")
-ACCOUNT_SCOPE = "personal"
-SUPPORTED_TOOLS = frozenset({"git", "python"})
-MOCK_ADAPTERS = ("claude-code", "codex")
+from . import routing
 
 
-def _excluded(reason: str) -> dict:
-    return {"worker_id": None, "adapter": None, "reason": reason}
+WORKER_ID = routing.MOCK_WORKER["worker_id"]
+PROJECTS = tuple(routing.MOCK_WORKER["projects"])
+MOCK_ADAPTERS = tuple(entry["adapter"] for entry in routing.MOCK_WORKER["adapters"])
 
 
 def plan(task: dict) -> dict:
-    """Return the first permitted mock assignment or an actionable exclusion."""
-    if task.get("project") not in PROJECTS:
-        return _excluded(f"The local worker is enabled for {PROJECTS}.")
-    if task.get("account_scope", ACCOUNT_SCOPE) != ACCOUNT_SCOPE:
-        return _excluded(f"This project permits only the {ACCOUNT_SCOPE} account scope.")
-    if task.get("mode") != "assisted":
-        return _excluded("Prototype supports only assisted routing.")
-    if task.get("classification") not in ("standard", "restricted"):
-        return _excluded("Prototype has no adapter for local-only tasks or unknown classifications.")
-
-    if task.get("pipeline") == "parser-handoff":
-        if task["classification"] != "restricted" or task.get("base_commit") != (
-            "d9a1dca16e2e4333d780bdc7211de103f9af347e"
-        ):
-            return _excluded("Handoffs require the restricted demo scope and the bundled B01 revision.")
-        if not {"read_inputs", "run_scoped_tests"} <= set(task["allowed_actions"]):
-            return _excluded("The demo needs read_inputs and run_scoped_tests.")
-
-    unavailable_tools = sorted(set(task.get("required_tools", [])) - SUPPORTED_TOOLS)
-    if unavailable_tools:
-        return _excluded(f"Tools unavailable on {WORKER_ID}: {', '.join(unavailable_tools)}.")
-
-    for adapter in task.get("allowed_adapters", []):
-        if adapter in MOCK_ADAPTERS:
-            return {
-                "worker_id": WORKER_ID,
-                "adapter": adapter,
-                "reason": f"{adapter} is the first eligible adapter in the task's allowlist for {WORKER_ID}.",
-            }
-    return _excluded("Allow claude-code or codex to use a Prototype mock adapter.")
+    """Route with no heartbeats: the local mock worker's own policy decision."""
+    return routing.plan(task)
 
 
 def _mock_result(adapter: str, attempt_id: str) -> dict:

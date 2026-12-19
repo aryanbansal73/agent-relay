@@ -9,7 +9,14 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
+from . import routing
+
 LEASE_SECONDS = 60
+SCHEMA_VERSION = 2
+RATE_LIMIT_BACKOFF = 300
+AUTH_FAILED_BACKOFF = 3600
+READ_ONLY = frozenset({"read_inputs", "run_scoped_tests", "review_patch"})
+ARTIFACT_KINDS = ("patch", "test_log", "report")
 
 
 def _json(value):
@@ -23,32 +30,87 @@ def _assignment(task_id, task, plan, version):
     return _json(plan), version, "sha256:" + digest, worker, status
 
 
+def _create_v1(db):
+    db.execute("""
+        CREATE TABLE tasks (
+            task_id TEXT PRIMARY KEY, submission_key TEXT UNIQUE NOT NULL,
+            task TEXT NOT NULL, plan TEXT NOT NULL, version INTEGER NOT NULL,
+            digest TEXT NOT NULL, worker_id TEXT, status TEXT NOT NULL,
+            lease_id TEXT UNIQUE, attempt_id TEXT UNIQUE, expires REAL, deadline REAL
+        )
+    """)
+    db.execute("""
+        CREATE TABLE events (
+            lease_id TEXT REFERENCES tasks(lease_id), seq INTEGER NOT NULL,
+            body TEXT NOT NULL, PRIMARY KEY (lease_id, seq)
+        )
+    """)
+    db.execute("PRAGMA user_version = 1")
+
+
+def _migrate_v2(db):
+    # Version 1 kept one attempt per task row, so a claimed row has used exactly one.
+    db.execute("ALTER TABLE tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    db.execute("UPDATE tasks SET attempts = 1 WHERE attempt_id IS NOT NULL")
+    # Re-dispatch gives a task several leases, so events now reference a lease table.
+    db.execute("""
+        CREATE TABLE leases (
+            lease_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(task_id),
+            attempt_id TEXT UNIQUE NOT NULL
+        )
+    """)
+    db.execute("INSERT INTO leases SELECT lease_id, task_id, attempt_id FROM tasks WHERE lease_id IS NOT NULL")
+    db.execute("ALTER TABLE events RENAME TO events_v1")
+    db.execute("""
+        CREATE TABLE events (
+            lease_id TEXT REFERENCES leases(lease_id), seq INTEGER NOT NULL,
+            body TEXT NOT NULL, PRIMARY KEY (lease_id, seq)
+        )
+    """)
+    db.execute("INSERT INTO events SELECT * FROM events_v1")
+    db.execute("DROP TABLE events_v1")
+    db.execute("CREATE TABLE workers (worker_id TEXT PRIMARY KEY, heartbeat TEXT NOT NULL, received REAL NOT NULL)")
+    db.execute("""
+        CREATE TABLE adapter_limits (
+            worker_id TEXT NOT NULL, adapter TEXT NOT NULL, until REAL NOT NULL,
+            reason TEXT NOT NULL, PRIMARY KEY (worker_id, adapter)
+        )
+    """)
+    db.execute("""
+        CREATE TABLE artifacts (
+            task_id TEXT NOT NULL REFERENCES tasks(task_id), attempt_id TEXT NOT NULL,
+            digest TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+            PRIMARY KEY (attempt_id, digest)
+        )
+    """)
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+class WorkerRefused(Exception):
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
 class Store:
-    def __init__(self, path):
+    """With routed=True the store plans with the fleet and limits it holds; otherwise callers supply plans."""
+
+    def __init__(self, path, *, clock=None, routed=False):
+        self._now = clock or (lambda: time())
+        self._routed = routed
         self._lock = Lock()
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
         with self._transaction() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version > 1:
+            if version > SCHEMA_VERSION:
                 raise ValueError("Unsupported database version")
             if version == 0:
-                db.execute("""
-                    CREATE TABLE tasks (
-                        task_id TEXT PRIMARY KEY, submission_key TEXT UNIQUE NOT NULL,
-                        task TEXT NOT NULL, plan TEXT NOT NULL, version INTEGER NOT NULL,
-                        digest TEXT NOT NULL, worker_id TEXT, status TEXT NOT NULL,
-                        lease_id TEXT UNIQUE, attempt_id TEXT UNIQUE, expires REAL, deadline REAL
-                    )
-                """)
-                db.execute("""
-                    CREATE TABLE events (
-                        lease_id TEXT REFERENCES tasks(lease_id), seq INTEGER NOT NULL,
-                        body TEXT NOT NULL, PRIMARY KEY (lease_id, seq)
-                    )
-                """)
-                db.execute("PRAGMA user_version = 1")
+                _create_v1(db)
+                version = 1
+            if version == 1:
+                _migrate_v2(db)
 
     def close(self):
         with self._lock:
@@ -62,13 +124,12 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    @staticmethod
-    def _read(db, task_id):
+    def _read(self, db, task_id):
         row = db.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         if row is None:
             raise KeyError(task_id)
         status = row["status"]
-        if status == "running" and row["expires"] <= time():
+        if status == "running" and row["expires"] <= self._now():
             status = "uncertain"
             db.execute("UPDATE tasks SET status = ? WHERE task_id = ?", (status, task_id))
         events = db.execute(
@@ -81,14 +142,77 @@ class Store:
             "digest": row["digest"],
             "version": row["version"],
             "status": status,
+            "attempts": row["attempts"],
             "events": [json.loads(event["body"]) for event in events],
         }
 
+    # Routing state: latest heartbeats, hub-side adapter limits and re-planning.
+
+    def _fleet(self, db):
+        return [(json.loads(row["heartbeat"]), row["received"])
+                for row in db.execute("SELECT heartbeat, received FROM workers")]
+
+    def _limits(self, db):
+        return [dict(row) for row in db.execute("SELECT * FROM adapter_limits")]
+
+    def _route(self, db, task):
+        return routing.plan(task, self._fleet(db), self._limits(db), self._now())
+
+    def _limit(self, db, worker_id, adapter, until, reason):
+        db.execute("""
+            INSERT INTO adapter_limits VALUES (?, ?, ?, ?)
+            ON CONFLICT (worker_id, adapter) DO UPDATE SET until = max(until, excluded.until),
+                reason = CASE WHEN excluded.until >= until THEN excluded.reason ELSE reason END
+        """, (worker_id, adapter, until, reason))
+
+    def _assign(self, db, task_id, task, plan, version):
+        db.execute("""
+            UPDATE tasks SET plan = ?, version = ?, digest = ?, worker_id = ?, status = ?
+            WHERE task_id = ?
+        """, (*_assignment(task_id, task, plan, version), task_id))
+
+    def _refresh(self, db):
+        """Re-plan every task that waits in queued with no worker. An identical plan is kept."""
+        if not self._routed:
+            return
+        rows = db.execute("""
+            SELECT task_id, task, plan, version FROM tasks
+            WHERE status = 'queued' AND worker_id IS NULL ORDER BY rowid
+        """).fetchall()
+        for row in rows:
+            task = json.loads(row["task"])
+            plan = self._route(db, task)
+            if plan != json.loads(row["plan"]):
+                self._assign(db, row["task_id"], task, plan, row["version"] + 1)
+
+    def _active_limits(self, db, worker_id):
+        rows = db.execute("""
+            SELECT adapter, until, reason FROM adapter_limits
+            WHERE worker_id = ? AND until > ? ORDER BY adapter
+        """, (worker_id, self._now()))
+        return [{"adapter": r["adapter"], "until": routing.iso(r["until"]), "reason": r["reason"]} for r in rows]
+
+    def heartbeat(self, heartbeat):
+        worker_id = heartbeat["worker_id"]
+        with self._transaction() as db:
+            db.execute("""
+                INSERT INTO workers VALUES (?, ?, ?) ON CONFLICT (worker_id)
+                DO UPDATE SET heartbeat = excluded.heartbeat, received = excluded.received
+            """, (worker_id, _json(heartbeat), self._now()))
+            for entry in heartbeat["adapters"]:
+                resets = entry.get("quota", {}).get("resets_at")
+                if entry["state"] == "rate_limited" and resets:
+                    self._limit(db, worker_id, entry["adapter"], routing.epoch(resets),
+                                f"heartbeat reported rate_limited ({entry['quota']['source']})")
+            self._refresh(db)
+            return self._active_limits(db, worker_id)
+
     def get(self, task_id):
         with self._transaction() as db:
+            self._refresh(db)
             return self._read(db, task_id)
 
-    def submit(self, key, task, plan):
+    def submit(self, key, task, plan=None):
         with self._transaction() as db:
             row = db.execute("SELECT task_id, task FROM tasks WHERE submission_key = ?", (key,)).fetchone()
             if row:
@@ -96,6 +220,8 @@ class Store:
                     raise ValueError("Idempotency key already used for a different task")
                 return self._read(db, row["task_id"])
             task_id = uuid4().hex
+            if plan is None:
+                plan = self._route(db, task)
             db.execute("""
                 INSERT INTO tasks (task_id, submission_key, task, plan, version, digest, worker_id, status)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -131,23 +257,43 @@ class Store:
             db.execute("UPDATE tasks SET status = ? WHERE task_id = ?", (status, task_id))
             return self._read(db, task_id)
 
+    def _claimable(self, db, worker_id):
+        rows = db.execute("""
+            SELECT task_id, task, plan FROM tasks
+            WHERE status = 'queued' AND worker_id = ? ORDER BY rowid
+        """, (worker_id,)).fetchall()
+        if not self._routed:
+            return rows[0] if rows else None
+        fleet, limits, now = self._fleet(db), self._limits(db), self._now()
+        # The approved pair must still pass every check, so a limited adapter receives no lease.
+        return next((row for row in rows if routing.eligible_pair(
+            json.loads(row["task"]), (worker_id, json.loads(row["plan"])["adapter"]), fleet, limits, now,
+        )), None)
+
     def claim(self, worker_id):
         with self._transaction() as db:
-            row = db.execute("""
-                SELECT task_id, task, plan FROM tasks
-                WHERE status = 'queued' AND worker_id = ? ORDER BY rowid LIMIT 1
-            """, (worker_id,)).fetchone()
+            now = self._now()
+            if self._routed and worker_id != routing.MOCK_WORKER["worker_id"]:
+                seen = db.execute("SELECT received FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+                if seen is None:
+                    raise WorkerRefused(403, f"Unknown worker {worker_id}: send a heartbeat before claiming")
+                if now - seen["received"] >= routing.HEARTBEAT_TTL:
+                    raise WorkerRefused(409, f"Worker {worker_id} has no heartbeat in the last "
+                                             f"{routing.HEARTBEAT_TTL} seconds: send one before claiming")
+            self._refresh(db)
+            row = self._claimable(db, worker_id)
             if row is None:
                 return None
             task = json.loads(row["task"])
-            now = time()
             deadline = now + task["limits"]["wall_seconds"]
             expires = min(now + LEASE_SECONDS, deadline)
             lease_id, attempt_id = uuid4().hex, uuid4().hex
             db.execute("""
-                UPDATE tasks SET status = 'running', lease_id = ?, attempt_id = ?, expires = ?, deadline = ?
+                UPDATE tasks SET status = 'running', lease_id = ?, attempt_id = ?, expires = ?, deadline = ?,
+                    attempts = attempts + 1
                 WHERE task_id = ?
             """, (lease_id, attempt_id, expires, deadline, row["task_id"]))
+            db.execute("INSERT INTO leases VALUES (?, ?, ?)", (lease_id, row["task_id"], attempt_id))
             return {
                 "lease_id": lease_id,
                 "attempt_id": attempt_id,
@@ -157,14 +303,29 @@ class Store:
                 "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
             }
 
+    def _lease(self, db, lease_id, event=None):
+        """The task row holding a current lease. A superseded lease only replays its own events."""
+        row = db.execute("SELECT * FROM tasks WHERE lease_id = ?", (lease_id,)).fetchone()
+        if row is not None:
+            return row
+        old = db.execute("SELECT task_id FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+        if old is None:
+            raise KeyError(lease_id)
+        if event is not None and db.execute(
+            "SELECT 1 FROM events WHERE lease_id = ? AND seq = ? AND body = ?",
+            (lease_id, event["seq"], _json(event)),
+        ).fetchone():
+            return old["task_id"]
+        raise ValueError("Lease no longer active: the task was dispatched again")
+
     def event(self, lease_id, event):
         with self._transaction() as db:
-            row = db.execute("SELECT * FROM tasks WHERE lease_id = ?", (lease_id,)).fetchone()
-            if row is None:
-                raise KeyError(lease_id)
+            row = self._lease(db, lease_id, event)
+            if isinstance(row, str):
+                return self._read(db, row)
             if event["lease_id"] != lease_id or event["attempt_id"] != row["attempt_id"]:
                 raise ValueError("Lease or attempt mismatch")
-            now = time()
+            now = self._now()
             if row["expires"] <= now:
                 raise ValueError("Lease expired")
             seq, body = event["seq"], _json(event)
@@ -180,15 +341,85 @@ class Store:
                 raise ValueError("Event sequence must increase")
             if row["status"] != "running":
                 raise ValueError("Lease no longer active")
+            patch = event.get("result", {}).get("patch_digest")
+            if patch and db.execute("""
+                SELECT 1 FROM artifacts WHERE attempt_id = ? AND digest = ? AND kind = 'patch'
+            """, (row["attempt_id"], patch)).fetchone() is None:
+                raise ValueError("patch_digest was not uploaded as a patch artifact on this attempt")
             db.execute("INSERT INTO events VALUES (?, ?, ?)", (lease_id, seq, body))
             kind = event["type"]
             if kind == "renew":
                 expires = min(now + LEASE_SECONDS, row["deadline"])
                 db.execute("UPDATE tasks SET expires = ? WHERE lease_id = ?", (expires, lease_id))
-            terminal = {"result": "review", "failure": "failed", "stopped": "cancelled"}
+            if kind == "failure":
+                self._fail(db, row, event["failure"], now)
+            terminal = {"result": "review", "stopped": "cancelled"}
             if kind in terminal:
                 db.execute("UPDATE tasks SET status = ? WHERE lease_id = ?", (terminal[kind], lease_id))
             return self._read(db, row["task_id"])
+
+    def _fail(self, db, row, failure, now):
+        """Record provider limits, then re-enter dispatch through planning or fail the task."""
+        task, plan = json.loads(row["task"]), json.loads(row["plan"])
+        category, worker_id = failure["category"], row["worker_id"]
+        if category == "rate_limited":
+            until = routing.epoch(failure["resets_at"]) if "resets_at" in failure else now + RATE_LIMIT_BACKOFF
+            self._limit(db, worker_id, plan["adapter"], until, f"rate_limited on attempt {row['attempt_id']}")
+        elif category == "auth_failed":
+            self._limit(db, worker_id, plan["adapter"], now + AUTH_FAILED_BACKOFF,
+                        f"auth_failed on attempt {row['attempt_id']}")
+        retry = (self._routed and failure["retryable"]
+                 and row["attempts"] < task["limits"]["max_attempts"]
+                 and (category == "rate_limited"
+                      or category == "timeout" and set(task["allowed_actions"]) <= READ_ONLY))
+        if not retry:
+            db.execute("UPDATE tasks SET status = 'failed' WHERE task_id = ?", (row["task_id"],))
+            return
+        new = self._route(db, task)
+        if new == plan:
+            # The approved pair is still the best eligible one, so its approval stands.
+            db.execute("UPDATE tasks SET status = 'queued' WHERE task_id = ?", (row["task_id"],))
+        else:
+            # A fallback or a wait is a new plan: new version and digest, approval needed again.
+            self._assign(db, row["task_id"], task, new, row["version"] + 1)
+
+    def upload(self, lease_id, kind, content):
+        if kind not in ARTIFACT_KINDS:
+            raise ValueError("Unknown artifact kind")
+        body = content.encode()
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()
+        with self._transaction() as db:
+            row = self._lease(db, lease_id)
+            if row["status"] != "running" or row["expires"] <= self._now():
+                raise ValueError("Lease no longer active")
+            existing = db.execute("SELECT kind FROM artifacts WHERE attempt_id = ? AND digest = ?",
+                                  (row["attempt_id"], digest)).fetchone()
+            if existing is None:
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?)",
+                           (row["task_id"], row["attempt_id"], digest, kind, content))
+            elif existing["kind"] != kind:
+                raise ValueError(f"Artifact already uploaded on this attempt as {existing['kind']}")
+            return {"digest": digest, "bytes": len(body)}
+
+    def artifacts(self, task_id):
+        with self._transaction() as db:
+            if db.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone() is None:
+                raise KeyError(task_id)
+            rows = db.execute("""
+                SELECT digest, kind, length(CAST(body AS BLOB)) AS bytes, attempt_id
+                FROM artifacts WHERE task_id = ? ORDER BY rowid
+            """, (task_id,))
+            return [dict(row) for row in rows]
+
+    def artifact(self, task_id, digest):
+        with self._transaction() as db:
+            row = db.execute("""
+                SELECT digest, kind, body AS content FROM artifacts
+                WHERE task_id = ? AND digest = ? ORDER BY rowid LIMIT 1
+            """, (task_id, digest)).fetchone()
+            if row is None:
+                raise KeyError(digest)
+            return dict(row)
 
     @contextmanager
     def memory_scope(self, lease_id):
@@ -198,7 +429,7 @@ class Store:
                 "SELECT * FROM tasks WHERE lease_id = ? AND status = 'running'",
                 (lease_id,),
             ).fetchone()
-            if row is None or row["expires"] <= time():
+            if row is None or row["expires"] <= self._now():
                 raise PermissionError
             yield {
                 "task_id": row["task_id"], "attempt_id": row["attempt_id"],
