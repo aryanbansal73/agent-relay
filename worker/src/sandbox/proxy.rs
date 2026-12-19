@@ -54,8 +54,17 @@ pub(crate) fn splice_limited<A: Duplex, B: Duplex>(a: A, b: B, to_b: &[u8], up_l
     }
     let up = std::thread::spawn(move || {
         let mut a = a;
-        let _ = io::copy(&mut Read::by_ref(&mut a).take(up_limit.unwrap_or(u64::MAX)), &mut b);
-        b.shut(Shutdown::Write);
+        match up_limit {
+            // A bounded request: stop reading from the client once its body is sent, but do not
+            // half-close the upstream, which many servers take as the client giving up.
+            Some(n) => {
+                let _ = io::copy(&mut Read::by_ref(&mut a).take(n), &mut b);
+            }
+            None => {
+                let _ = io::copy(&mut a, &mut b);
+                b.shut(Shutdown::Write);
+            }
+        }
     });
     let _ = io::copy(&mut b2, &mut a2);
     a2.shut(Shutdown::Write);
