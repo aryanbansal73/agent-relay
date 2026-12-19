@@ -14,18 +14,21 @@ Body: a [worker heartbeat](../schemas/worker-capabilities.schema.json). The hub 
 - The hub stores the latest heartbeat per worker with its receive time. A worker is *live* for 30 seconds after its last heartbeat (`HEARTBEAT_TTL`).
 - A worker whose `sandbox` is missing or `none` is recorded but never eligible. Unsupported isolation blocks dispatch.
 - Adapter `state` other than `ready` makes that pair ineligible. `rate_limited` with `quota.resets_at` also records a limit until that time.
+- An invalid body, a non-slug `worker_id` or `local-mock` gets `422`.
 - Response: `{"accepted": true, "limits": [{"adapter": "codex", "until": "2026-12-19T08:00:00+00:00", "reason": "..."}]}` listing active hub-side limits for this worker.
 - Receiving a heartbeat re-plans tasks that wait with no eligible worker (see Re-planning).
 
 ### POST /v1/leases/claim
 
-Body `{"worker_id": "<id>"}`. The id must be `local-mock` or a live worker. Response is unchanged from phase 2: `lease_id`, `attempt_id`, `task_id`, `task`, `plan`, `expires_at`, and `memory_token` for leases whose task uses the `parser-handoff` pipeline. Each claim increments the task's attempt count.
+Body `{"worker_id": "<id>"}`. The id must be `local-mock` or a live worker. Response is unchanged from phase 2: `lease_id`, `attempt_id`, `task_id`, `task`, `plan`, `expires_at`, and `memory_token` for leases whose task uses the `parser-handoff` pipeline. Each claim increments the task's attempt count. An unknown worker gets `403` and a worker whose last heartbeat is 30 seconds old or more gets `409`. Before handing out an approved task the hub re-checks its pair, so a limited, non-ready or full pair gets no lease and the task stays `queued` with its approval. The response is `null` when nothing is claimable.
 
 ### POST /v1/leases/{lease_id}/artifacts
 
 Body `{"kind": "patch" | "test_log" | "report", "content": "<UTF-8 text, at most 1,000,000 bytes>"}`. Accepted only while the lease is running and unexpired. Returns `{"digest": "sha256:<hex>", "bytes": <n>}`. Re-uploading identical content is idempotent.
 
-A `result` event with `patch_digest` is refused unless that digest was uploaded on the same attempt with kind `patch`.
+Refusals: `404` for an unknown lease, `409` once the lease is not running or has expired, or when the same content was already uploaded on the attempt with another kind, `413` above the size limit, `422` for another kind or non-UTF-8 content.
+
+A `result` event with `patch_digest` is refused with `409` unless that digest was uploaded on the same attempt with kind `patch`. Once a task is dispatched again, events and uploads on the earlier lease get `409`, except an exact replay of an event already stored.
 
 ### GET /v1/tasks/{task_id}/artifacts and GET /v1/tasks/{task_id}/artifacts/{digest}
 
@@ -37,12 +40,12 @@ Unchanged schema. New behavior for `failure` events:
 
 - `rate_limited`: the hub records a limit on the (worker, adapter) pair until `resets_at`, or for 300 seconds when absent.
 - `auth_failed`: the hub records a limit on the pair for 3600 seconds. The worker's next heartbeat should report `auth_failed` too.
-- If `retryable` is true, the category is `rate_limited` or `timeout`, and the task has attempts left (`attempts < limits.max_attempts`), the task re-enters dispatch. The hub re-runs planning with every policy check. A new pair gets a new plan version and digest and waits in `awaiting_approval`, because a fallback needs approval. If nothing is eligible the task waits in `queued` with no worker and a reason that names the reset time.
+- If `retryable` is true, the category is `rate_limited` or `timeout` (only when every allowed action is read-only), and the task has attempts left (`attempts < limits.max_attempts`), the task re-enters dispatch. The hub re-runs planning with every policy check. A new pair gets a new plan version and digest and waits in `awaiting_approval`, because a fallback needs approval. If nothing is eligible the task waits in `queued` with no worker and a reason that names the reset time.
 - Otherwise the task becomes `failed`, as before.
 
 ### Re-planning
 
-Planning is a pure function of the task, the live fleet and active limits. The hub re-plans every task that is `queued` with no worker when it receives a heartbeat, a claim or a plan read. An identical plan keeps its version and digest. A changed plan bumps the version.
+Planning is a pure function of the task, the live fleet and active limits. The hub re-plans every task that is `queued` with no worker when it receives a heartbeat, a claim or a plan read. An identical plan keeps its version and digest. A changed plan bumps the version. When a retry picks the same pair again, the task returns to `queued` with its approval and digest.
 
 ## Routing
 
