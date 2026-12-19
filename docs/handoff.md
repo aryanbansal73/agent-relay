@@ -40,11 +40,11 @@ Do not run the worker from an interactive terminal or with real repositories or 
 | M5 | Medium | `sandbox/proxy.rs`, `init.rs` | Unbounded proxy and forwarder threads, per-read rather than per-head timeouts | Connection caps, request-head deadline |
 | M6 | Medium | `sandbox/init.rs` | tmpfs mounts unsized, `/dev` writable | `size=` on tmpfs, read-only `/dev` |
 | L1 | Low | `sandbox/proxy.rs` | Pipelined requests and bare-LF headers forwarded | Reject bare CR/LF, one request per connection |
-| L2 | Low | `sandbox/spawn.rs` | Stale runtime-dir sweep follows symlinks in `/tmp` | `lstat`, owner check, `unlinkat` |
-| L3 | Low | `supervisor.rs` | Job directories world-readable | Tighter modes |
+| L2 | Low | `sandbox/spawn.rs` | Stale runtime-dir sweep follows symlinks in `/tmp` | Fixed: `fstatat` without following, real directory owned by the euid (or the mapped agent uid), `O_NOFOLLOW` open plus fstat recheck, `unlinkat` relative to that fd |
+| L3 | Low | `supervisor.rs` | Job directories world-readable | Fixed: job tree is 0700 and job files 0600; with a root supervisor the tree is chowned to the mapped uid and only `state_dir` and `jobs/` are 0711 (traverse, no listing) |
 | L4 | Low | sandbox | No seccomp, nested namespaces allowed | Seccomp filter |
 
-Also: redact or validate agent-supplied `handoff_id` and `resets_at`; drop `safe.directory=*` from the host clone and require git 2.45.1 or later; refuse a claim whose attempt ID matches a running job; keep renewing the lease during evidence collection; let a `ready` heartbeat lift a hub `auth_failed` limit.
+Also: redact or validate agent-supplied `handoff_id` and `resets_at`; drop `safe.directory=*` from the host clone and require git 2.45.1 or later; let a `ready` heartbeat lift a hub `auth_failed` limit. Done on `p3-security-rest`: a claim whose attempt ID matches a running job is refused (same lease: skipped silently; another lease: a non-retryable `failure` for that lease only, nothing launched), and the lease is renewed during evidence collection until the terminal event.
 
 ## Suggested next steps, in order
 
