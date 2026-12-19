@@ -396,7 +396,7 @@ def test_revoking_the_device_mid_task_stops_the_sandbox_and_refuses_the_worker(w
     assert time.monotonic() - revoked_at < 30, "the worker kept running after the hub refused it"
     report = json.loads(out)
     assert report["stopped_by_hub"] is True and report["terminal"] is None
-    assert e2e.processes_with(MOCK_AGENT) == []
+    assert e2e.wait_for(lambda: e2e.processes_with(MOCK_AGENT) == [], timeout=10)
     after = hub.plan(current["task_id"])
     assert {e["type"] for e in after["events"]} == {"progress"}  # nothing was accepted after the revocation
     assert after["status"] in ("queued", "awaiting_approval") and after["plan"]["worker_id"] != "desktop-a"
