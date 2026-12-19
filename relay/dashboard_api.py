@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .approvals import Approvals, SlackNotifier, TelegramNotifier, WebhookNotifier
 from .passkeys import PasskeyError, Passkeys
+from .phones import PREFIX as PHONE_PREFIX, Phones, refuse_for_phone
 from .sessions import COOKIE, SESSION_SECONDS, Db, Sessions, dashboard_db_path
 
 STATIC = Path(__file__).resolve().parent / "dashboard"
@@ -50,6 +51,7 @@ class Dashboard:
         self.db = Db(dashboard_db_path(hub_path))
         self.sessions = Sessions(self.db, clock)
         self.passkeys = Passkeys(self.db, rp_id, origin, clock)
+        self.phones = Phones(self.db, clock)
         notifiers = [WebhookNotifier(webhook_url)] if webhook_url else []
         self.approvals = Approvals(self.db, store, self.passkeys, clock=clock, notifiers=notifiers,
                                    base_url=origin, task_ids=self._waiting_ids)
@@ -86,6 +88,13 @@ class Dashboard:
     def owner_auth(self, request: Request):
         """The owner bearer token (CLI, never with an Origin header), or a dashboard session cookie."""
         supplied = request.headers.get("authorization")
+        if supplied is not None and supplied.startswith(f"Bearer {PHONE_PREFIX}"):
+            # The Android app (relay.phones). It never sends Origin; a browser that does is refused.
+            if "origin" in request.headers or self.phones.lookup(supplied[len("Bearer "):]) is None:
+                raise HTTPException(403, "Phone not paired or revoked: pair it again from Settings")
+            refuse_for_phone(request)
+            request.state.auth = "phone"
+            return
         if supplied is not None:
             if "origin" in request.headers or not secrets.compare_digest(
                     supplied.encode(), f"Bearer {self.owner_token}".encode()):
@@ -105,7 +114,7 @@ class Dashboard:
 
     def before_decision(self, request: Request, task_id, decision):
         """Approving a restricted task needs a passkey; a session alone cannot do it."""
-        if decision == "approve" and getattr(request.state, "auth", None) == "session":
+        if decision == "approve" and getattr(request.state, "auth", None) in ("session", "phone"):
             if self.store.get(task_id)["task"].get("classification") == "restricted":
                 raise HTTPException(403, "Restricted approvals require a passkey: use the approval page")
 

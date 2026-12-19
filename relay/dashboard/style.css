@@ -199,3 +199,8 @@ kbd { font: 11px var(--mono); color: var(--muted); border: 1px solid var(--line-
 .kbar { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); border: 1px solid var(--line); background: var(--panel);
   border-radius: 7px; padding: 4px 8px 4px 10px; font-size: 13px; cursor: pointer; box-shadow: none; }
 .kbar:hover { color: var(--text); }
+
+/* Connect a phone */
+.qr-wrap { display: flex; justify-content: center; padding: 18px; background: #fff; border: 1px solid var(--line); border-radius: 12px; margin: 12px 0; }
+canvas.qr { width: 260px; height: 260px; image-rendering: pixelated; }
+ol.steps { padding-left: 20px; margin: 0 0 6px; } ol.steps li { margin: 4px 0; }

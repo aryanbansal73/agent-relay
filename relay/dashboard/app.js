@@ -552,6 +552,40 @@ async function machinesView() {
   ];
 }
 
+// Draw a QR code from the hub's module rows on a canvas: no image, no third-party code.
+function qrCanvas(rows) {
+  const scale = 7, quiet = 4, n = rows.length, size = (n + quiet * 2) * scale;
+  const canvas = el("canvas", { width: String(size), height: String(size), class: "qr", role: "img", "aria-label": "Pairing QR code" });
+  const g = canvas.getContext("2d");
+  g.fillStyle = "#ffffff"; g.fillRect(0, 0, size, size);
+  g.fillStyle = "#000000";
+  rows.forEach((row, y) => { for (let x = 0; x < row.length; x++) if (row[x] === "1") g.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale); });
+  return canvas;
+}
+async function openConnectPhone() {
+  const body = el("div", { class: "drawer-body" }, "Creating a code…");
+  overlay.replaceChildren(el("div", { class: "scrim", onclick: closeOverlay }),
+    el("aside", { class: "drawer", role: "dialog", "aria-label": "Connect a phone" },
+      el("div", { class: "drawer-head" }, el("h2", {}, "Connect a phone"), el("span", { class: "spacer" }),
+        el("button", { type: "button", class: "ghost", onclick: closeOverlay, "aria-label": "Close" }, "✕")),
+      body,
+      el("div", { class: "drawer-foot" }, el("button", { type: "button", onclick: () => { closeOverlay(); render(); } }, "Done"))));
+  try {
+    const r = await api("POST", "/v1/phones/pairing");
+    const copy = el("button", { type: "button", class: "small" }, "Copy link");
+    copy.addEventListener("click", () => navigator.clipboard.writeText(r.payload).then(() => say("Link copied", "ok")));
+    body.replaceChildren(
+      el("ol", { class: "steps" },
+        el("li", {}, "Install the Agent Relay app on your Android phone."),
+        el("li", {}, "Open it and tap ", el("strong", {}, "Scan QR code"), "."),
+        el("li", {}, "Point the camera here. That's it: no typing, no passwords.")),
+      el("div", { class: "qr-wrap" }, r.qr ? qrCanvas(r.qr) : el("p", { class: "muted" }, "QR drawing needs the segno package on the hub. Use the link instead.")),
+      el("p", { class: "muted" }, "Works once, for 5 minutes. The phone must reach ", el("code", {}, r.hub),
+        ": use a tailnet name (tailscale serve) or your LAN address, not 127.0.0.1."),
+      el("div", { class: "toolbar" }, copy));
+  } catch (e) { body.replaceChildren(el("p", { class: "muted" }, e.message)); }
+}
+
 function openAddMachine() {
   const id = el("input", { type: "text", placeholder: "laptop-b", pattern: "[a-z0-9][a-z0-9._\\-]{0,63}" });
   const out = el("div");
@@ -693,8 +727,9 @@ async function costsView() {
 // ---------------------------------------------------------------- settings
 
 async function settingsView() {
-  const [control, keys, policies] = await Promise.all([
-    api("GET", "/v1/control").catch(() => null), api("GET", "/v1/passkeys").catch(() => null), api("GET", "/v1/policies").catch(() => [])]);
+  const [control, keys, policies, phones] = await Promise.all([
+    api("GET", "/v1/control").catch(() => null), api("GET", "/v1/passkeys").catch(() => null), api("GET", "/v1/policies").catch(() => []),
+    api("GET", "/v1/phones").catch(() => [])]);
   const out = [pageHead("Settings", "Dispatch, approvals and your session.")];
   if (control) {
     const sw = el("button", { type: "button", class: `switch ${control.paused ? "" : "on"}`, "aria-label": "Dispatch", "aria-pressed": control.paused ? "false" : "true" });
@@ -707,6 +742,13 @@ async function settingsView() {
       : "Not configured. Start the hub with --rp-id and --origin to use passkeys and phone approvals.",
     keys.configured ? button("Register a passkey", registerPasskey, "primary") : null));
   }
+  out.push(card("Phones", "The Agent Relay Android app: approvals, live tasks and new tasks from your phone",
+    button("Connect a phone", openConnectPhone, "primary"),
+    table(["Phone", "Paired", "Last seen", ""], phones.map((ph) => [ph.name, ago(ph.created), ago(ph.last_seen),
+      button("Revoke", () => {
+        if (!window.confirm(`Revoke ${ph.name}? The app on it signs out at once.`)) throw new Error("cancelled");
+        return api("DELETE", `/v1/phones/${ph.phone_id}`);
+      }, "small danger")]), null, "No phones yet", "Connect one to approve tasks from anywhere.")));
   out.push(card("Standing policies", "Autonomous mode runs tasks that fit an approved policy without asking", null,
     table(["Project", "Agents", "Data", "Budget", "Expires", "State"], (policies || []).map((pol) => [
       pol.project || (pol.policy || {}).project, ((pol.allowed_adapters || (pol.policy || {}).allowed_adapters) || []).map((a) => chip(a)),
@@ -758,6 +800,7 @@ function commands() {
     ["New task", "n", openComposer],
     ...Object.entries(VIEWS).map(([key, [label]], i) => [`Go to ${label}`, `g ${"tmarcs"[i]}`, go(`#/${key}`)]),
     ["Add a machine", "", openAddMachine],
+    ["Connect a phone", "", openConnectPhone],
     ["Toggle dark mode", "", toggleTheme],
   ];
   for (const t of cache.tasks.slice(0, 40)) {
