@@ -10,3 +10,6 @@ __pycache__/
 .relay/
 *.sqlite*
 /worker/target/
+
+# Claude Code agent worktrees
+.claude/worktrees/
