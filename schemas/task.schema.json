@@ -10,6 +10,8 @@
     "schema_version": {"const": 1},
     "project": {"$ref": "#/$defs/slug"},
     "objective": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "kind": {"enum": ["docs", "tests", "bugfix", "review", "refactor", "feature", "investigate", "ops"], "description": "Optional owner label. Without it the hub classifies the objective (relay/effort.py)."},
+    "effort": {"enum": ["auto", "low", "medium", "high", "xhigh", "max"], "description": "Starting effort. auto or absent lets the classifier choose and climb a ladder on retries; a fixed value pins every attempt."},
     "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "mode": {"enum": ["manual", "assisted", "autonomous"]},
     "classification": {"enum": ["standard", "restricted", "local_only"]},

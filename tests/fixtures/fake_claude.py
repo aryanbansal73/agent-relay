@@ -66,7 +66,17 @@ def result(text, *, error=False, cost=0.0123):
           "total_cost_usd": cost, "usage": {"input_tokens": 1234, "output_tokens": 321}})
 
 
+EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+
+
 def check_argv(args):
+    # The lease may add --effort LEVEL and --model NAME after the fixed flags (effort routing, ADR 0006).
+    args = list(args)
+    while len(args) > len(EXPECTED) + 1 and args[-2] in ("--effort", "--model"):
+        flag, value = args[-2], args[-1]
+        if flag == "--effort" and value not in EFFORTS or not value:
+            return False
+        del args[-2:]
     if len(args) != len(EXPECTED):
         return False
     return all(want is None or got == want for got, want in zip(args, EXPECTED))

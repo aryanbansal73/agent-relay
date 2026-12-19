@@ -20,7 +20,7 @@ Body: a [worker heartbeat](../schemas/worker-capabilities.schema.json). The hub 
 
 ### POST /v1/leases/claim
 
-Body `{"worker_id": "<id>"}`. The id must be `local-mock` or a live worker. Response is unchanged from phase 2: `lease_id`, `attempt_id`, `task_id`, `task`, `plan`, `expires_at`, and `memory_token` for leases whose task uses the `parser-handoff` pipeline. Each claim increments the task's attempt count. An unknown worker gets `403` and a worker whose last heartbeat is 30 seconds old or more gets `409`. Before handing out an approved task the hub re-checks its pair, so a limited, non-ready or full pair gets no lease and the task stays `queued` with its approval. The response is `null` when nothing is claimable.
+Body `{"worker_id": "<id>"}`. The id must be `local-mock` or a live worker. Response is unchanged from phase 2: `lease_id`, `attempt_id`, `task_id`, `task`, `plan`, `expires_at`, and `memory_token` for leases whose task uses the `parser-handoff` pipeline. A lease may also carry `effort` (one of `low`, `medium`, `high`, `xhigh`, `max`: the current rung of the plan's effort ladder) and `model` (from the owner's routing profile). The worker drops any `effort` outside that list and any `model` that is not 1 to 64 characters of letters, digits and `. _ : / -` starting with a letter or digit. Claude Code receives `--effort` and `--model`; Codex receives `-c model_reasoning_effort="…"` (`max` becomes `xhigh`) and `-m`; local and mock adapters ignore both. Each claim increments the task's attempt count. An unknown worker gets `403` and a worker whose last heartbeat is 30 seconds old or more gets `409`. Before handing out an approved task the hub re-checks its pair, so a limited, non-ready or full pair gets no lease and the task stays `queued` with its approval. The response is `null` when nothing is claimable.
 
 ### POST /v1/leases/{lease_id}/artifacts
 
@@ -40,7 +40,7 @@ Unchanged schema. New behavior for `failure` events:
 
 - `rate_limited`: the hub records a limit on the (worker, adapter) pair until `resets_at`, or for 300 seconds when absent.
 - `auth_failed`: the hub records a limit on the pair for 3600 seconds. The worker's next heartbeat should report `auth_failed` too.
-- If `retryable` is true, the category is `rate_limited` or `timeout` (only when every allowed action is read-only), and the task has attempts left (`attempts < limits.max_attempts`), the task re-enters dispatch. The hub re-runs planning with every policy check. A new pair gets a new plan version and digest and waits in `awaiting_approval`, because a fallback needs approval. If nothing is eligible the task waits in `queued` with no worker and a reason that names the reset time.
+- If `retryable` is true, the category is `rate_limited` or `timeout` (only when every allowed action is read-only), and the task has attempts left (`attempts < limits.max_attempts`), the task re-enters dispatch. The hub re-runs planning with every policy check. A new pair gets a new plan version and digest and waits in `awaiting_approval`, because a fallback needs approval. If nothing is eligible the task waits in `queued` with no worker and a reason that names the reset time. Separately, an `agent_error` failure on a task whose approved plan has a higher effort rung, attempts left and only sandbox-local actions moves the task one rung up the ladder and queues it again under the same plan digest ([effort routing](effort-routing.md)).
 - Otherwise the task becomes `failed`, as before.
 
 ### Re-planning

@@ -208,6 +208,9 @@ pub struct InvocationContext<'a> {
     pub credential: Option<(String, String)>,
     /// The hub as a destination, when the lease carries a memory token.
     pub memory_hub: Option<Destination>,
+    /// Validated effort level and model from the lease (see `Claim::valid_effort`).
+    pub effort: Option<&'a str>,
+    pub model: Option<&'a str>,
 }
 
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {

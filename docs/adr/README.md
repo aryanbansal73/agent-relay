@@ -9,6 +9,7 @@ Each file records one decision: the context, the choice, and what it costs. Numb
 | [0003](0003-own-worker-protocol-evaluate-a2a.md) | Keep the lease protocol, evaluate A2A as a facade | Proposed |
 | [0004](0004-dashboard-static-no-build.md) | Serve the dashboard as static files with no build step | Accepted |
 | [0005](0005-private-prototype.md) | Operate as a private prototype | Accepted |
+| [0006](0006-deterministic-effort-routing.md) | Classify tasks deterministically and climb an effort ladder on retries | Accepted |
 
 Template:
 

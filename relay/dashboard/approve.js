@@ -9,11 +9,11 @@ const b64u = {
 };
 
 function row(label, value) {
-  const p = document.createElement("p");
-  const strong = document.createElement("strong");
-  strong.textContent = label + ": ";
-  p.append(strong, document.createTextNode(value === null || value === undefined ? "none" : String(value)));
-  return p;
+  const dt = document.createElement("dt");
+  dt.textContent = label;
+  const dd = document.createElement("dd");
+  dd.textContent = value === null || value === undefined ? "none" : String(value);
+  return [dt, dd];
 }
 
 async function decide(info, decision) {
@@ -35,14 +35,21 @@ async function start() {
   const res = await fetch(`/v1/approvals/${requestId}`, { credentials: "omit" });
   const info = await res.json().catch(() => ({}));
   if (!res.ok) { banner.textContent = `Cannot approve: ${info.detail || res.status}`; return; }
-  view.replaceChildren(row("Task", info.title), row("Project", info.project), row("Assignment", info.assignment),
-    row("Spend cap (USD)", info.max_cost_usd), row("Plan digest", info.digest), row("Expires", new Date(info.expires_at * 1000).toISOString()));
+  const list = document.createElement("dl");
+  list.className = "kv";
+  list.append(...row("Task", info.title), ...row("Project", info.project), ...row("Assignment", info.assignment),
+    ...row("Spend cap (USD)", info.max_cost_usd), ...row("Plan digest", info.digest),
+    ...row("Expires", new Date(info.expires_at * 1000).toLocaleString()));
+  const buttons = document.createElement("div");
+  buttons.className = "buttons";
   for (const decision of ["approve", "reject"]) {
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = decision;
+    b.className = decision === "approve" ? "primary" : "danger";
+    b.textContent = decision === "approve" ? "Approve with passkey" : "Reject";
     b.addEventListener("click", () => decide(info, decision).catch((e) => { banner.textContent = `Failed: ${e.message}`; }));
-    view.append(b);
+    buttons.append(b);
   }
+  view.replaceChildren(list, buttons);
 }
 start();

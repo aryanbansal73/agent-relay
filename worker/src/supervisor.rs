@@ -648,6 +648,8 @@ impl Worker {
             max_cost_usd: task.limits.max_cost_usd,
             credential: credential.clone(),
             memory_hub,
+            effort: claim.valid_effort(),
+            model: claim.valid_model(),
         };
         let inv = adapters::invocation(&adapter, &ctx);
         let (uid, gid) = match self.mapped_ids() {

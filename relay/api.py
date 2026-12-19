@@ -21,6 +21,7 @@ from .ca import CA
 from .device_api import HubContext, install_devices, refuse_device_ids_locally
 from .devices import Devices
 from . import budgets, modes
+from .routing_api import install_fleet, install_routing
 from .operator_api import install_operator
 from .steering import install_steering
 from . import pipelines
@@ -156,6 +157,8 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     issue_token = install_memory(app, store, memory, owner, key=hub.memory_key)
     install_devices(app, hub, owner)
     install_operator(app, store, owner)
+    install_routing(app, store, owner)
+    install_fleet(app, store, owner)
     install_steering(app, store, owner)
     pipelines.install_pipelines(app, store, owner)
     dash.install(app)

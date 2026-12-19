@@ -20,6 +20,56 @@ from .worker import run_once
 DEFAULT_WORKER_LISTEN = "127.0.0.1:8766"
 
 
+def _version(binary):
+    import shutil
+    import subprocess
+    path = shutil.which(binary)
+    if not path:
+        return None
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10)
+        return (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr).strip() else path
+    except (OSError, subprocess.TimeoutExpired):
+        return path
+
+
+def doctor(state, port):
+    """Print one line per check, like t3code's provider health checks. Exit 1 if a required check fails."""
+    rows, failed = [], False
+
+    def check(name, ok, detail, required=True):
+        nonlocal failed
+        failed |= required and not ok
+        rows.append(f"{'ok  ' if ok else ('FAIL' if required else 'warn')}  {name:<22} {detail}")
+
+    check("python", sys.version_info >= (3, 11), sys.version.split()[0])
+    hub = state / "hub.sqlite"
+    check("hub state", hub.exists(), str(state) if hub.exists() else f"none in {state} (run serve once on the hub)", required=False)
+    if (state / "owner").exists():
+        try:
+            response = httpx.get(f"http://127.0.0.1:{port}/v1/fleet", timeout=3, trust_env=False,
+                                 headers={"Authorization": f"Bearer {(state / 'owner').read_text()}"})
+            live = [w["worker_id"] for w in response.json().get("workers", []) if w.get("live") and not w.get("builtin")]
+            check("hub reachable", response.status_code == 200,
+                  f"127.0.0.1:{port}, live machines: {', '.join(live) or 'none'}" if response.status_code == 200
+                  else f"HTTP {response.status_code}", required=False)
+        except (httpx.HTTPError, ValueError) as error:
+            check("hub reachable", False, f"127.0.0.1:{port}: {error.__class__.__name__}", required=False)
+    agents = {"claude": "Claude Code (claude-code adapter)", "codex": "Codex CLI (codex adapter)"}
+    found = 0
+    for binary, label in agents.items():
+        version = _version(binary)
+        found += bool(version)
+        check(binary, bool(version), f"{version} · {label}" if version else f"not on PATH · {label}", required=False)
+    check("agent CLIs", found > 0, f"{found} of {len(agents)} found" if found
+          else "none found: install Claude Code or Codex on worker machines (the mock agent still works)", required=False)
+    worker = Path(__file__).resolve().parent.parent / "worker" / "target" / "release" / "relay-worker"
+    check("relay-worker build", worker.exists(), str(worker) if worker.exists()
+          else "not built here (cargo build --release in worker/ on each worker machine)", required=False)
+    print("\n".join(rows))
+    return 1 if failed else 0
+
+
 def _listen(text):
     host, sep, port = text.rpartition(":")
     if not sep or not port.isdigit() or not host:
@@ -129,6 +179,7 @@ def main():
         decision = commands.add_parser(action)
         decision.add_argument("task_id")
         decision.add_argument("digest")
+    commands.add_parser("doctor", help="check this machine: hub state, hub reachable, agent CLIs installed")
     operator_cli.add_commands(commands)
     pipelines.add_commands(commands)
     args = parser.parse_args()
@@ -160,6 +211,8 @@ def main():
         print(f"{args.origin or f'http://127.0.0.1:{args.port}'}/dashboard/login?code={code}")
         print("Single use, valid 5 minutes.", file=sys.stderr)
         return
+    if args.command == "doctor":
+        sys.exit(doctor(state, args.port))
     if args.command == "worker-token":
         # Local only: derived from the hub's worker secret, bound to one worker id.
         if not re.fullmatch(SLUG, args.worker_id):

@@ -1,0 +1,161 @@
+# Set up and use Agent Relay
+
+This guide takes you from a fresh checkout to a dashboard where you hand tasks to Claude Code, Codex or a local model on your own machines, either by picking an agent yourself or letting Auto routing choose one.
+
+**Status:** the hub, the dashboard, the routing logic and the sandboxed worker are tested against mock agents and fake CLIs. No run with a real Claude Code or Codex account has been tested yet, and the dashboard has been checked in headless Chrome, not on a phone. Keep real secrets and important repositories out of it until you have tried it on a throwaway project.
+
+## 1. What runs where
+
+| Piece | Where | What it does |
+| --- | --- | --- |
+| **Hub** (`python -m relay serve`) | One always-on machine you own | Holds tasks, plans them, enforces policy, serves the dashboard on `127.0.0.1:8765` |
+| **Dashboard** | Your browser, on the hub machine or over a private network | Tasks, machines, agents, routing, costs and settings in one place |
+| **Worker** (`relay-worker serve`) | Every machine that runs agents (Linux) | Heartbeats, claims approved tasks, runs one agent per task in a sandbox, returns a patch |
+| **Built-in mock worker** | Inside the hub | Lets you try everything with no worker and no accounts |
+
+## 2. Install the hub
+
+You need Python 3.12 and git.
+
+```sh
+git clone https://github.com/aryanbansal73/agent-relay.git
+cd agent-relay
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m relay serve
+```
+
+State goes into `.relay/` in the checkout (SQLite, tokens, the hub CA). It is ignored by git.
+
+## 3. Open the dashboard
+
+In a second terminal on the hub machine:
+
+```sh
+source .venv/bin/activate
+python -m relay dashboard
+```
+
+It prints a link like `http://127.0.0.1:8765/dashboard/login?code=…`. Open it. The link works once, for 5 minutes, and the session lasts 12 hours. Run the command again whenever you need a new one.
+
+The tabs:
+
+| Tab | Use it to |
+| --- | --- |
+| **Tasks** | See everything at a glance, approve or reject, and create tasks with **New task** (shortcut: `n`) |
+| **Machines** | See which machines are online, add one with **Add machine**, approve joins, revoke a machine |
+| **Agents** | See which agents (Claude Code, Codex, local models) are ready on which machine, and clear rate limits |
+| **Routing** | Choose which agent and model each type of task prefers, set effort bounds, and try the classifier |
+| **Costs** | Spend by project, agent, account or task, measured versus estimated |
+| **Settings** | Pause all dispatch, register passkeys, see standing policies, sign out |
+
+## 4. Try it with the mock agents
+
+1. Click **New task**. Project `parser-demo`, objective `Fix the off-by-one in src/parser.py`. Watch the preview: it shows the detected type, difficulty, effort ladder and which agent would take it.
+2. Leave Type and Effort on **Auto** and mode on **Assisted**, and click **Create task**.
+3. On the task page, read the **Routing decision** card, then click **Approve**. (Tasks marked *restricted* need a passkey, see step 8. Use *standard* for this test.)
+4. In a terminal run `python -m relay work` once to let the built-in mock worker take it. The task moves to **In review**.
+
+## 5. Choose agents per type of task, or let Auto decide
+
+Every task gets a **type** (docs, tests, bugfix, review, refactor, feature, investigate, ops), a **difficulty** from 0 to 100 and an **effort ladder** such as `low › high › xhigh`. How it decides, and the research behind it, is in [effort routing](effort-routing.md).
+
+- **Auto (default).** Leave Type and Effort on Auto. The hub starts at the lowest effort that fits. If the agent reports it could not finish, the hub retries one rung higher, up to the profile's cap, without asking again, because you approved the whole ladder.
+- **Pick per task.** In New task, set Type or Effort yourself. A fixed effort pins every attempt.
+- **Pick per type.** On **Routing**, for each type set:
+  - *Preferred agents*: for example `codex, claude-code` for bugfixes. The first eligible one wins. A task's own allowed agents still limit the choice.
+  - *Models*: for example `claude-code=claude-sonnet-5-5, codex=gpt-6.1-sol`. Claude Code receives `--model`, Codex `-m`.
+  - *Min and max effort*: for example reviews between `medium` and `high`.
+- **Pick the agent yourself.** Choose **Manual** mode in New task. The task page then lists every agent and machine that passes the checks, and you click **Assign**.
+- **No approval at all.** **Autonomous** mode runs tasks that fit a standing policy you approved. Create one with `POST /v1/policies` (see [operator protocol](operator-protocol.md)) and approve it.
+
+## 6. Add a real worker on the hub machine
+
+Needs Linux with unprivileged user namespaces, Rust and the agent CLIs you want. On Ubuntu 24.04 first run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
+
+```sh
+cargo build --release --manifest-path worker/Cargo.toml
+```
+
+Put each provider key in its own file readable only by you, for example `~/.config/relay/claude.key` with `chmod 600`. Claude Code runs in `--bare` mode, which uses an API key, not your subscription login. Then write `.relay/worker.json`:
+
+```json
+{
+  "worker_id": "desktop-a",
+  "hub_url": "http://127.0.0.1:8765",
+  "token_file": "/path/to/agent-relay/.relay/worker",
+  "state_dir": "/path/to/agent-relay/.relay/worker-state",
+  "tools": ["git", "python"],
+  "projects": {"my-project": {"checkout": "/path/to/my-project"}},
+  "adapters": [
+    {"adapter": "claude-code", "kind": "claude-code", "account_alias": "personal-claude",
+     "binary": "/usr/local/bin/claude", "tested_versions": ["PUT `claude --version` HERE"],
+     "ro_paths": ["/usr/local/lib/node_modules"], "egress": ["api.anthropic.com:443"],
+     "credential": {"env": "ANTHROPIC_API_KEY", "file": "/home/you/.config/relay/claude.key"}},
+    {"adapter": "codex", "kind": "codex", "account_alias": "personal-codex",
+     "binary": "/usr/local/bin/codex", "tested_versions": ["PUT `codex --version` HERE"],
+     "egress": ["api.openai.com:443"], "credential": {"env": "OPENAI_API_KEY", "file": "/home/you/.config/relay/openai.key"}}
+  ]
+}
+```
+
+Check and start it:
+
+```sh
+worker/target/release/relay-worker probe --config .relay/worker.json   # expect "sandbox": "os_native"
+worker/target/release/relay-worker serve --config .relay/worker.json
+```
+
+The machine shows as **Connected** on the Machines tab, and its agents appear on Agents. The full configuration reference is in [worker/README.md](../worker/README.md).
+
+**Codex and budgets:** the hub only gives a task with a dollar budget to an agent that can enforce a hard cap. Claude Code can (`--max-budget-usd`); the Codex CLI cannot, so in this version Codex only takes tasks through the [macOS subscription route](macos.md). If you want Codex on paid API tasks with a soft cap, that is a policy change to make deliberately.
+
+## 7. Add another machine, Tailscale style
+
+Put the hub and your workers on one private network, such as a tailnet, and expose only the worker port to workers.
+
+1. Start the hub with the worker listener on its tailnet address:
+   ```sh
+   python -m relay serve --worker-listen 100.64.0.5:8766
+   ```
+2. On **Machines**, click **Add machine**, type a name such as `laptop-b` and click **Create pairing code**. The drawer shows the exact `relay-worker enroll` command, valid for 10 minutes.
+3. On the new machine, build the worker, write a `worker.json` whose `hub_url` is the worker URL the drawer shows (no `token_file`), and run the command. It prints a device fingerprint.
+4. Back on **Machines**, the machine appears under **Waiting to join**. Paste the fingerprint it printed and click **Approve**. A mismatch is refused.
+5. Run `relay-worker serve --config worker.json` on the new machine. It renews its certificate automatically. **Revoke** cuts it off at once.
+
+A sample tailnet policy is in the [pairing protocol](pairing-protocol.md).
+
+## 8. Approve from your phone
+
+Serve the hub over HTTPS on a name your phone can reach (for example with `tailscale serve`), and start it with that name:
+
+```sh
+python -m relay serve --rp-id relay.your-tailnet.ts.net --origin https://relay.your-tailnet.ts.net --webhook-url https://your-notifier.example/hook
+```
+
+On **Settings**, click **Register a passkey**. When a restricted task needs approval, the hub posts a pointer-only message to the webhook. The link opens the approval page, which asks for your passkey. See [dashboard and phone approvals](dashboard.md).
+
+## 9. Day to day
+
+- **Steer** a running task from its page: a short note such as "don't touch the lockfile". The agent acknowledges it, or the page says the agent cannot take mid-run input.
+- **Stop** a task from its page, or **pause** all dispatch on Settings.
+- **Rate limits** appear on Agents with their reset time. **Clear** lifts one early.
+- **Costs** separates provider-measured spend from CLI estimates.
+- **Ctrl or Cmd+K** opens the command palette to jump to any tab or recent task. `n` starts a task.
+- The CLI still does everything: `python -m relay --help`.
+
+## 10. Troubleshooting
+
+Start with `python -m relay doctor` on the machine in question. It prints one line per check: Python version, hub state, whether the hub answers, whether `claude` and `codex` are on PATH and their versions, and whether `relay-worker` is built.
+
+| You see | Do this |
+| --- | --- |
+| "No dashboard session" | Run `python -m relay dashboard` again and open the new link |
+| A task stays **Queued** with "Pick an agent" or a reason | Read the reason on the task page. Usually no live machine serves the project, an agent is rate limited, or the budget cannot be enforced |
+| Machine shows **Offline** | The worker has not sent a heartbeat for 30 seconds. Check `relay-worker serve` is running and can reach the hub |
+| Agent chip is orange or red | Hover it: `rate_limited`, `auth_failed` (fix the key file) or `disabled` (add the CLI version to `tested_versions`) |
+| Approve fails with "requires a passkey" | The task is restricted. Use **Send to phone** on its page, or set the task to standard data |
+| `probe` says `sandbox: none` | User namespaces are blocked. See step 6 |
+
+Run the tests with `python -m pytest -q` and `cargo test --manifest-path worker/Cargo.toml`.

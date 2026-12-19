@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from . import budgets
+from . import budgets, effort
 
 HEARTBEAT_TTL = 30
 MOCK_WORKER = {
@@ -90,8 +90,20 @@ def _budget_problem(task, worker, entry):
     return (6, problem) if problem else None
 
 
-def evaluate(task, fleet, limits, now):
-    """Return (ranked eligible pairs, reason when none). Each pair is (worker, adapter entry)."""
+def _profile(task, profiles):
+    """(classification, the owner profile for its kind). Profiles may be None: the shipped defaults."""
+    from .profiles import DEFAULTS
+    profiles = profiles or DEFAULTS
+    kind = task.get("kind") or effort.detect_kind(task.get("objective", ""))[0]
+    profile = profiles.get(kind, {})
+    return effort.classify(task, profile), profile
+
+
+def evaluate(task, fleet, limits, now, profiles=None):
+    """Return (ranked eligible pairs, reason when none). Each pair is (worker, adapter entry).
+
+    The owner profile for the task's kind re-orders pairs that passed every check; it never adds one.
+    """
     limits = list(limits)
     workers = candidates(fleet, now)
     project = task.get("project")
@@ -144,27 +156,43 @@ def evaluate(task, fleet, limits, now):
         if timed:
             reason += " Also " + "; ".join(timed) + "."
         return [], reason
-    eligible.sort(key=lambda pair: (allowed.index(pair[1]["adapter"]), _mock(pair[0]), pair[0]["worker_id"]))
+    prefer = _profile(task, profiles)[1].get("prefer") or []
+    rank = lambda a: prefer.index(a) if a in prefer else len(prefer)  # noqa: E731
+    eligible.sort(key=lambda pair: (rank(pair[1]["adapter"]), allowed.index(pair[1]["adapter"]),
+                                    _mock(pair[0]), pair[0]["worker_id"]))
     return eligible, None
 
 
-def plan(task, fleet=(), limits=(), now=0.0):
+def routing_note(task, adapter, profiles=None):
+    """The classification and model choice the plan records for this adapter (covered by the digest)."""
+    classification, profile = _profile(task, profiles)
+    model = (profile.get("models") or {}).get(adapter)
+    return dict(classification, **({"model": model} if model else {}))
+
+
+def plan(task, fleet=(), limits=(), now=0.0, profiles=None):
     """Pick the highest-ranked eligible (worker, adapter) pair or explain the first failing check."""
-    eligible, reason = evaluate(task, fleet, limits, now)
+    eligible, reason = evaluate(task, fleet, limits, now, profiles)
     if not eligible:
         return _excluded(reason)
     worker, entry = eligible[0]
     adapter, worker_id = entry["adapter"], worker["worker_id"]
     position = task["allowed_adapters"].index(adapter) + 1
+    note = routing_note(task, adapter, profiles)
+    prefer = _profile(task, profiles)[1].get("prefer") or []
+    why = (f"{note['kind']} profile prefers {adapter}" if adapter in prefer else f"allowlist position {position}")
     return {
         "worker_id": worker_id,
         "adapter": adapter,
-        "reason": (f"{adapter} on {worker_id} is the highest-ranked eligible pair: allowlist position "
-                   f"{position}, sandbox {worker.get('sandbox', 'none')}, egress {entry.get('egress')}."),
+        "reason": (f"{adapter} on {worker_id} is the highest-ranked eligible pair: {why}, "
+                   f"sandbox {worker.get('sandbox', 'none')}, egress {entry.get('egress')}. "
+                   f"Classified as {note['kind']} with difficulty {note['difficulty']}, "
+                   f"starting at {note['effort']} effort."),
+        "routing": note,
     }
 
 
 def eligible_pair(task, assigned, fleet, limits, now):
     """Whether the approved (worker_id, adapter) still passes every check right now."""
-    eligible, _ = evaluate(task, fleet, limits, now)
+    eligible, _ = evaluate(task, fleet, limits, now, None)
     return any((w["worker_id"], e["adapter"]) == assigned for w, e in eligible)

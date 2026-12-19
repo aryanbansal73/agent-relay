@@ -8,7 +8,7 @@ pub const ALLOWED_TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash(python3 -m pytes
 
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     let binary = cfg.binary.clone().unwrap_or_default();
-    let argv = vec![
+    let mut argv = vec![
         binary.to_string_lossy().into_owned(),
         "--bare".into(),
         "-p".into(),
@@ -23,6 +23,12 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
         "--max-budget-usd".into(),
         format!("{}", ctx.max_cost_usd),
     ];
+    if let Some(effort) = ctx.effort {
+        argv.extend(["--effort".into(), effort.into()]);
+    }
+    if let Some(model) = ctx.model {
+        argv.extend(["--model".into(), model.into()]);
+    }
     Invocation {
         argv,
         env: vec![
@@ -263,7 +269,7 @@ mod tests {
     #[test]
     fn argv_matches_the_protocol() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some(("ANTHROPIC_API_KEY".into(), "sk-x".into())), memory_hub: None };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some(("ANTHROPIC_API_KEY".into(), "sk-x".into())), memory_hub: None, effort: None, model: None };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(
             inv.argv,
@@ -275,5 +281,13 @@ mod tests {
         }
         assert_eq!(inv.destinations[0].to_string(), "api.anthropic.com:443");
         assert!(inv.ro_binds.iter().any(|(h, _)| h.to_str() == Some("/usr/local/lib/node_modules")));
+    }
+
+    #[test]
+    fn effort_and_model_from_the_lease_become_flags() {
+        let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: Some("high"), model: Some("claude-sonnet-5-5") };
+        let inv = crate::adapters::invocation(&cfg, &ctx);
+        assert_eq!(&inv.argv[inv.argv.len() - 4..], ["--effort", "high", "--model", "claude-sonnet-5-5"]);
     }
 }

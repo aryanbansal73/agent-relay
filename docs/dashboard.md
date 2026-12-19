@@ -12,6 +12,25 @@ The code is valid 5 minutes and works once. Opening the link sets an `HttpOnly`,
 
 Every owner route accepts the owner bearer token or a session. A session request that changes state must carry `X-CSRF-Token`, and an `Origin` header, if sent, must be the hub's own origin. Bearer requests with an `Origin` header are still refused.
 
+## Layout
+
+One console with six tabs, styled after the Tailscale admin console. It follows the system light or dark theme; the command palette can switch it.
+
+| Tab | What it does |
+| --- | --- |
+| Tasks | Counts, search and status filters, inline Approve and Reject, and each task's routing decision, pipeline, activity, artifacts, trace, cost, manual agent pick and steering |
+| Machines | Live heartbeats, paired devices, machines waiting to join (check the fingerprint, then approve), Revoke, and Add machine with a pairing code |
+| Agents | Each adapter, the machines that offer it, and usage limits you can clear |
+| Routing | The per-type profiles (preferred agents, model, effort floor and cap), a classifier you can try, and how Auto decides ([effort routing](effort-routing.md)) |
+| Costs | Measured and estimated spend by project |
+| Settings | Pause all work, passkeys, standing policies, sign out |
+
+**New task** (`n`) opens a composer with a live routing preview. Access presets (Read only, Edit and test, Full) set the allowed actions in one click, and Ctrl or Cmd+Enter creates the task. The Activity card can show all events, only problems, or only the final result; the choice is kept in the browser.
+
+Keyboard: Ctrl or Cmd+K (or `/`) opens the command palette to jump to any tab or recent task, `n` starts a task, `g` then `t`, `m`, `a`, `r`, `c` or `s` jumps to a tab, and Escape closes a drawer. Live pages refresh every 5 seconds unless you are typing, a drawer is open, or you opened a section yourself.
+
+The palette, access presets and activity filter are borrowed from [t3code](https://github.com/pingdotgg/t3code), as is the idea behind `python -m relay doctor`, which checks a machine for hub state, a reachable hub and installed agent CLIs.
+
 ## Passkeys and phone approvals
 
 Start the hub with the relying party and origin the browser sees:

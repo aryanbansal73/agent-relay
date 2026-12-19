@@ -9,7 +9,7 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import budgets, control, modes, pipelines, policies, reconcile, routing, steering
+from . import budgets, control, effort, modes, pipelines, policies, profiles, reconcile, routing, steering
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 4
@@ -17,6 +17,7 @@ RATE_LIMIT_BACKOFF = 300
 AUTH_FAILED_BACKOFF = 3600
 MAX_LIMIT_SECONDS = 24 * 3600  # an agent-supplied reset time never disables an adapter for longer
 READ_ONLY = frozenset({"read_inputs", "run_scoped_tests", "review_patch"})
+LADDER_SAFE = READ_ONLY | {"edit_sandbox", "return_patch"}  # nothing leaves the sandbox before review
 ARTIFACT_KINDS = ("patch", "test_log", "report")
 
 
@@ -154,6 +155,8 @@ class Store:
                 _migrate_v4(db)
             steering.ensure(db)
             pipelines.ensure(db)  # IF NOT EXISTS tables: no schema-version bump
+            profiles.ensure(db)
+            db.execute("CREATE TABLE IF NOT EXISTS effort_rungs (task_id TEXT PRIMARY KEY, rung INTEGER NOT NULL)")
 
     def close(self):
         with self._lock:
@@ -205,12 +208,13 @@ class Store:
 
     def _route(self, db, task, task_id=None):
         if task.get("mode") == "manual":
-            return modes.MANUAL_WAIT  # the owner assigns a pair; the hub proposes nothing
+            # The owner assigns a pair; the hub proposes nothing but still records the classification.
+            return dict(modes.MANUAL_WAIT, routing=routing.routing_note(task, None, profiles.load(db)))
         if task_id:  # a pipeline step's must_differ_from removes adapters
             task, why = pipelines.narrow(db, task_id, task)
             if why:
                 return {"worker_id": None, "adapter": None, "reason": why}
-        return routing.plan(task, self._fleet(db), self._limits(db), self._now())
+        return routing.plan(task, self._fleet(db), self._limits(db), self._now(), profiles.load(db))
 
     def _limit(self, db, worker_id, adapter, until, reason):
         until = min(until, self._now() + MAX_LIMIT_SECONDS)
@@ -372,7 +376,7 @@ class Store:
         if control.paused(db):
             return None
         rows = db.execute("""
-            SELECT task_id, task, plan FROM tasks
+            SELECT task_id, task, plan, attempts FROM tasks
             WHERE status = 'queued' AND worker_id = ? ORDER BY rowid
         """, (worker_id,)).fetchall()
         fleet, limits, now = self._fleet(db), self._limits(db), self._now()
@@ -415,8 +419,8 @@ class Store:
                 WHERE task_id = ?
             """, (lease_id, attempt_id, expires, deadline, row["task_id"]))
             db.execute("INSERT INTO leases VALUES (?, ?, ?, ?)", (lease_id, row["task_id"], attempt_id, worker_id))
-            budgets.start_attempt(db, self._fleet(db), row["task_id"], attempt_id, worker_id, task,
-                                  json.loads(row["plan"]), now)
+            plan = json.loads(row["plan"])
+            budgets.start_attempt(db, self._fleet(db), row["task_id"], attempt_id, worker_id, task, plan, now)
             lease = {
                 "lease_id": lease_id,
                 "attempt_id": attempt_id,
@@ -425,6 +429,13 @@ class Store:
                 "task_id": row["task_id"],
                 "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
             }
+            # The effort ladder is part of the approved plan: retries climb it after a failure.
+            step = db.execute("SELECT rung FROM effort_rungs WHERE task_id = ?", (row["task_id"],)).fetchone()
+            rung = effort.effort_for_attempt(plan.get("routing"), step[0] if step else 0)
+            if rung:
+                lease["effort"] = rung
+            if (plan.get("routing") or {}).get("model"):
+                lease["model"] = plan["routing"]["model"]
             if self.traces is not None:  # adds trace_id and traceparent
                 lease.update(self.traces.claim(row["task_id"], attempt_id, worker_id))
             return lease
@@ -521,6 +532,18 @@ class Store:
                  and row["attempts"] < task["limits"]["max_attempts"]
                  and (category == "rate_limited"
                       or category == "timeout" and set(task["allowed_actions"]) <= READ_ONLY))
+        # Effort ladder: an agent that reports it could not finish gets one more attempt at the next
+        # approved rung. Only for tasks with no effects outside the sandbox (no memory writes).
+        step = db.execute("SELECT rung FROM effort_rungs WHERE task_id = ?", (row["task_id"],)).fetchone()
+        rung = step[0] if step else 0
+        ladder = (plan.get("routing") or {}).get("ladder") or []
+        if (not retry and self._routed and category == "agent_error" and rung + 1 < len(ladder)
+                and row["attempts"] < task["limits"]["max_attempts"]
+                and set(task["allowed_actions"]) <= LADDER_SAFE):
+            db.execute("INSERT INTO effort_rungs VALUES (?, ?) ON CONFLICT (task_id) DO UPDATE SET rung = excluded.rung",
+                       (row["task_id"], rung + 1))
+            self._span(row["task_id"], "escalate", effort=ladder[rung + 1])
+            retry = True
         if not retry:
             db.execute("UPDATE tasks SET status = 'failed' WHERE task_id = ?", (row["task_id"],))
             return

@@ -88,6 +88,11 @@ def memory_probe(tags):
 
 def main():
     args = sys.argv[1:]
+    # The lease may add -c model_reasoning_effort="LEVEL" and -m NAME before the prompt (ADR 0006).
+    while len(args) > len(EXPECTED) and args[-3] in ("-c", "-m"):
+        if args[-3] == "-c" and not re.fullmatch(r'model_reasoning_effort="(low|medium|high|xhigh)"', args[-2]):
+            break
+        del args[-3:-1]
     if args == ["--version"]:
         print(f"codex-cli {VERSION}")
         return 0

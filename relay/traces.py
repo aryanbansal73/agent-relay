@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from threading import Lock
 from time import time
 
-SPAN_NAMES = ("submit", "plan", "decision", "claim", "event", "artifact")
+SPAN_NAMES = ("submit", "plan", "decision", "claim", "event", "artifact", "escalate")
 
 
 def _iso(seconds):

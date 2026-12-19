@@ -53,9 +53,32 @@ pub struct Claim {
     pub trace_id: Option<String>,
     #[serde(default)]
     pub traceparent: Option<String>,
+    /// Effort level for this attempt, from the approved plan's effort ladder.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Model chosen by the owner's routing profile for this adapter.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
+/// Effort levels the hub may send. Anything else is dropped, never passed to a CLI.
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 impl Claim {
+    /// The effort level, only if it is one of the known levels.
+    pub fn valid_effort(&self) -> Option<&str> {
+        self.effort.as_deref().filter(|e| EFFORT_LEVELS.contains(e))
+    }
+
+    /// The model name, only if it is a short name of letters, digits and `. _ : / -`
+    /// that does not start with `-`, so it can never be read as a flag.
+    pub fn valid_model(&self) -> Option<&str> {
+        self.model.as_deref().filter(|m| {
+            !m.is_empty() && m.len() <= 64 && m.as_bytes()[0].is_ascii_alphanumeric()
+                && m.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:/".contains(&b))
+        })
+    }
+
     /// The trace id to put on events, only if it is a well-formed 32 hex id.
     pub fn valid_trace_id(&self) -> Option<&str> {
         self.trace_id.as_deref().filter(|t| is_trace_id(t))
@@ -439,5 +462,27 @@ mod tests {
         assert_eq!(c.valid_trace_id(), None);
         assert_eq!(c.valid_traceparent(), None);
         assert_eq!(claim_with(None, None).valid_traceparent(), None);
+    }
+}
+
+#[cfg(test)]
+mod routing_field_tests {
+    use super::Claim;
+
+    fn claim(effort: &str, model: &str) -> Claim {
+        serde_json::from_value(serde_json::json!({
+            "lease_id": "l", "attempt_id": "a", "task_id": "t", "task": {}, "plan": {},
+            "effort": effort, "model": model,
+        })).unwrap()
+    }
+
+    #[test]
+    fn only_known_effort_levels_and_safe_model_names_pass() {
+        assert_eq!(claim("high", "claude-opus-5-5").valid_effort(), Some("high"));
+        assert_eq!(claim("high", "claude-opus-5-5").valid_model(), Some("claude-opus-5-5"));
+        assert_eq!(claim("ultra; rm", "x").valid_effort(), None);
+        assert_eq!(claim("low", "--dangerously-skip-permissions").valid_model(), None);
+        assert_eq!(claim("low", "a b").valid_model(), None);
+        assert_eq!(claim("low", &"m".repeat(65)).valid_model(), None);
     }
 }

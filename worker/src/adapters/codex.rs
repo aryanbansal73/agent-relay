@@ -10,7 +10,7 @@ pub const LAST_MESSAGE: &str = "/home/agent/last-message.txt";
 
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     let binary = cfg.binary.clone().unwrap_or_default();
-    let argv = vec![
+    let mut argv = vec![
         binary.to_string_lossy().into_owned(),
         "exec".into(),
         "--json".into(),
@@ -20,8 +20,16 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
         "--skip-git-repo-check".into(),
         "-o".into(),
         LAST_MESSAGE.into(),
-        ctx.prompt.to_string(),
     ];
+    if let Some(effort) = ctx.effort {
+        // Codex has no `max`; its highest documented level is `xhigh`.
+        let level = if effort == "max" { "xhigh" } else { effort };
+        argv.extend(["-c".into(), format!("model_reasoning_effort=\"{level}\"")]);
+    }
+    if let Some(model) = ctx.model {
+        argv.extend(["-m".into(), model.into()]);
+    }
+    argv.push(ctx.prompt.to_string());
     Invocation {
         argv,
         env: vec![("CODEX_HOME".into(), "/home/agent/.codex".into())],
@@ -177,7 +185,7 @@ mod tests {
     #[test]
     fn argv_matches_the_protocol() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[1].clone();
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: None, model: None };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(
             inv.argv,
@@ -185,5 +193,13 @@ mod tests {
              "--skip-git-repo-check", "-o", LAST_MESSAGE, "# Task"]
         );
         assert!(inv.env.contains(&("CODEX_HOME".into(), "/home/agent/.codex".into())));
+    }
+
+    #[test]
+    fn effort_maps_to_reasoning_effort_and_max_becomes_xhigh() {
+        let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[1].clone();
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: Some("max"), model: Some("gpt-test") };
+        let inv = crate::adapters::invocation(&cfg, &ctx);
+        assert_eq!(&inv.argv[9..], ["-c", "model_reasoning_effort=\"xhigh\"", "-m", "gpt-test", "# Task"]);
     }
 }

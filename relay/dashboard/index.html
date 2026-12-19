@@ -8,12 +8,19 @@
 <script src="/dashboard/app.js" defer></script>
 </head>
 <body>
-<header>
-  <h1>Agent Relay</h1>
-  <nav id="nav"></nav>
-  <span id="whoami"></span>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#/tasks" aria-label="Agent Relay home">
+      <span class="logo" aria-hidden="true"><span class="on"></span><span></span><span class="on"></span><span></span><span class="on"></span><span></span><span class="on"></span><span></span><span class="on"></span></span>
+      Agent Relay
+    </a>
+    <nav class="tabs" id="nav" aria-label="Sections"></nav>
+    <span class="spacer"></span>
+    <span class="who" id="whoami"></span>
+  </div>
 </header>
-<p id="banner" role="status"></p>
-<main id="view"></main>
+<main class="page" id="view"></main>
+<div id="overlay"></div>
+<p class="banner" id="banner" role="status"></p>
 </body>
 </html>

@@ -6,6 +6,8 @@ Give one task to a coordinator, review its proposed assignments, and let Claude 
 
 **macOS** · [Run a text task with a ChatGPT or Claude subscription](docs/macos.md) and verify the bundled parser example.
 
+**New here?** The [setup and usage guide](docs/setup.md) goes from install to a first real task, and `python -m relay doctor` checks a machine. Auto mode picks the agent and effort per task with a deterministic classifier ([effort routing](docs/effort-routing.md)).
+
 ## Run the local demo
 
 From the checkout root, use Python 3.12 in two terminals. Start the hub in the first.
@@ -154,7 +156,9 @@ Tasks can also start from a GitHub label, a pull request comment or a schedule, 
 | Where to start | What it covers |
 | --- | --- |
 | [Architecture](docs/architecture.md) | Routing, worker protocol, storage, memory and recovery |
-| [Dashboard and phone approvals](docs/dashboard.md) | Browser login, passkeys, approval requests and notifier channels |
+| [Setup and usage guide](docs/setup.md) | Install, pair machines, sign in to agents, run tasks and troubleshoot |
+| [Effort routing](docs/effort-routing.md) | How Auto classifies a task, picks the agent and effort, and climbs the effort ladder on failure |
+| [Dashboard and phone approvals](docs/dashboard.md) | The console layout, shortcuts, browser login, passkeys, approval requests and notifier channels |
 | [Security model](docs/security.md) | Device pairing, credentials, network boundaries and incident response |
 | [Implementation plan](docs/roadmap.md) | Work packages, dependencies and release tests |
 | [Adapter contract](docs/adapters.md) | How Claude Code, Codex and local models are run headless, failure categories and quota-aware routing |

@@ -2,7 +2,7 @@
 
 import json
 
-from . import pipelines, routing
+from . import pipelines, profiles, routing
 
 MANUAL_WAIT = {
     "worker_id": None, "adapter": None,
@@ -15,7 +15,7 @@ def eligible(store, db, task, task_id=None):
     task, excluded = pipelines.narrow(db, task_id, task) if task_id else (task, None)
     if excluded:
         return [], excluded
-    pairs, why = routing.evaluate(task, store._fleet(db), store._limits(db), store._now())
+    pairs, why = routing.evaluate(task, store._fleet(db), store._limits(db), store._now(), profiles.load(db))
     allowed = task["allowed_adapters"]
     return [{
         "worker_id": worker["worker_id"], "adapter": entry["adapter"],
@@ -50,7 +50,8 @@ def assign(store, task_id, digest, worker_id, adapter):
             raise ValueError(f"{worker_id}/{adapter} is not eligible now: "
                              + (why or "it is not among the eligible pairs"))
         plan = {"worker_id": worker_id, "adapter": adapter,
-                "reason": f"Assigned by the owner: {adapter} on {worker_id}."}
+                "reason": f"Assigned by the owner: {adapter} on {worker_id}.",
+                "routing": routing.routing_note(current["task"], adapter, profiles.load(db))}
         if plan == current["plan"] and current["status"] == "queued":
             return current
         plan_json, version, new_digest, worker, _ = _assignment(task_id, current["task"], plan,
