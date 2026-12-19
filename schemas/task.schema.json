@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryanbansal73/agent-relay/schemas/task.schema.json",
+  "title": "Task envelope",
+  "description": "What the owner submits to POST /v1/tasks. The hub intersects these requests with owner, project and worker policy; nothing here grants access by itself.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "project", "objective", "mode", "classification", "allowed_adapters", "allowed_actions", "limits"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "project": {"$ref": "#/$defs/slug"},
+    "objective": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "mode": {"enum": ["manual", "assisted", "autonomous"]},
+    "classification": {"enum": ["standard", "restricted", "local_only"]},
+    "allowed_adapters": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/slug"}},
+    "account_scope": {"$ref": "#/$defs/slug"},
+    "required_tools": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/slug"}},
+    "inputs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "allowed_actions": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["read_inputs", "edit_sandbox", "run_scoped_tests", "return_patch", "propose_handoff", "review_patch"]}
+    },
+    "requires_approval": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["dispatch", "release_filtered_context", "fallback", "budget_increase", "steering_message"]}
+    },
+    "pipeline": {"$ref": "#/$defs/slug", "description": "Optional pipeline template ID, see pipeline.schema.json"},
+    "trigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "source_ref"],
+      "properties": {
+        "kind": {"enum": ["owner", "github_label", "github_comment", "schedule"]},
+        "source_ref": {"type": "string", "minLength": 1}
+      }
+    },
+    "notify": {"type": "array", "uniqueItems": true, "items": {"enum": ["dashboard", "push", "telegram", "slack", "email"]}},
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_attempts", "wall_seconds", "max_cost_usd"],
+      "properties": {
+        "max_attempts": {"type": "integer", "minimum": 1, "maximum": 10},
+        "wall_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "max_cost_usd": {"type": "number", "minimum": 0}
+      }
+    }
+  },
+  "$defs": {
+    "slug": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"}
+  }
+}

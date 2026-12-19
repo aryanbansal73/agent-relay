@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "lease_id": "lease_01HZX5A1",
+  "attempt_id": "att_01HZX4S2_2",
+  "seq": 7,
+  "sent_at": "2026-12-19T05:52:03Z",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "type": "result",
+  "result": {"outcome": "patch", "handoff_id": "ho_8Rn3yL0qMt", "patch_digest": "sha256:aa11bb22cc33dd44ee55ff6600778899aabbccddeeff00112233445566778899"},
+  "usage": {"source": "client_estimate", "input_tokens": 48210, "output_tokens": 3120, "cost_usd": 0.41}
+}

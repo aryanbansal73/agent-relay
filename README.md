@@ -31,14 +31,27 @@ flowchart TD
   Y --> D[Codex with account B or local model]
 ```
 
-**Manual** lets you pick an eligible worker. **Assisted** shows the assignment and waits for approval. **Autonomous** dispatches within a policy you have already approved. All three modes enforce the same restrictions on data and actions.
+**Manual** lets you pick an eligible worker. **Assisted** shows the assignment and waits for approval, which you can give from your phone. **Autonomous** dispatches within a policy you have already approved. All three modes enforce the same restrictions on data and actions.
+
+Tasks can also start from a GitHub label, a pull request comment or a schedule, follow a reusable pipeline such as diagnose, fix and cross-provider review, and take short steering messages while they run.
 
 | Where to start | What it covers |
 | --- | --- |
 | [Architecture](docs/architecture.md) | Routing, worker protocol, storage, memory and recovery |
 | [Security model](docs/security.md) | Device pairing, credentials, network boundaries and incident response |
 | [Implementation plan](docs/roadmap.md) | Work packages, dependencies and release tests |
-| [Example task](examples/task.json) | A synthetic task with explicit permissions |
+| [Adapter contract](docs/adapters.md) | How Claude Code, Codex and local models are run headless, failure categories and quota-aware routing |
+| [Schemas](schemas/) and [examples](examples/) | Task, handoff, worker heartbeat, lease event and pipeline formats, validated in CI |
+| [Benchmark](docs/benchmark.md) | The fixed task set and metrics used to judge routing and handoffs |
+| [Decisions](docs/adr/README.md) and [open questions](docs/open-questions.md) | What has been decided, and what still needs a decision |
 | [Reuse assessment](docs/reuse.md) | Candidate upstream projects and licensing checks |
 
 The proposed v1 serves one owner across their own devices. Public hosting, multi-tenant access, automatic merging and account pooling are outside the first release.
+
+## Checks
+
+```bash
+pip install "jsonschema[format]>=4.18"
+python scripts/validate_examples.py   # every example matches its schema
+scripts/check_mermaid.sh             # every Mermaid diagram renders
+```

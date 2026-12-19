@@ -30,6 +30,19 @@ Use a separate provider adapter with a dedicated credential profile. Only the ad
 
 Bind approval to the exact action, project, input digest, destination, device, account, cost cap and expiry. Consume it once. For external writes, require worker-side verification independent of the hub or keep the operation disabled. In v1 return patches for manual merge. Do not allow arbitrary remote shell commands.
 
+### Approvals away from the desk
+
+Assisted mode waits on the owner, so the notifier can send approval requests to a phone. A notification is only a pointer: it carries the task title, the assignment, the spend cap and a link, never repository content or secrets.
+
+- The approve action opens the dashboard over the private network and asks for a passkey. A one-tap approve inside the notification is not allowed for restricted projects.
+- The approval binds to the plan digest shown in the request. If the plan changes before the owner answers, the old request becomes invalid.
+- Channels such as Telegram or Slack are delivery only. Messages sent back through them never count as approval, and their bot tokens live on the hub with no access to project data.
+- Unanswered requests expire, and the task stays in `AwaitingApproval` with the reason shown.
+
+### Steering and triggers
+
+A steering message is untrusted text passed to the agent. It cannot change permissions, budgets or destinations, and it is logged with the attempt. Triggers from GitHub webhooks require signature checks and an owner-authored label or comment, and always need approval in v1.
+
 ## Data handling
 
 - **Standard** permits project-approved providers and scoped context.

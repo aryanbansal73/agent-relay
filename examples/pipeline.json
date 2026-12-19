@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "pipeline_id": "diagnose-fix-review",
+  "description": "One agent diagnoses, a second patches, a third agent from a different provider reviews before the owner decides.",
+  "steps": [
+    {"id": "diagnose", "role": "diagnose", "actions": ["read_inputs", "run_scoped_tests", "propose_handoff"], "prefer_adapters": ["claude-code"], "gate": "none"},
+    {"id": "fix", "role": "implement", "after": ["diagnose"], "actions": ["read_inputs", "edit_sandbox", "run_scoped_tests", "return_patch"], "prefer_adapters": ["codex"], "gate": "tests_pass"},
+    {"id": "review", "role": "review", "after": ["fix"], "actions": ["read_inputs", "review_patch"], "must_differ_from": ["fix"], "gate": "owner_approval"}
+  ]
+}
