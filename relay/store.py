@@ -9,7 +9,7 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import budgets, control, modes, policies, reconcile, routing
+from . import budgets, control, modes, policies, reconcile, routing, steering
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 4
@@ -152,6 +152,7 @@ class Store:
                 version = 3
             if version == 3:
                 _migrate_v4(db)
+            steering.ensure(db)
 
     def close(self):
         with self._lock:
@@ -188,6 +189,7 @@ class Store:
             "attempts": row["attempts"],
             "events": [json.loads(event["body"]) for event in events],
             **control.read_fields(db, row, status),
+            **steering.read_fields(db, task_id),
         }
 
     # Routing state: latest heartbeats, hub-side adapter limits and re-planning.
@@ -433,7 +435,8 @@ class Store:
 
     def event(self, lease_id, event):
         with self._transaction() as db:
-            return control.annotate(db, lease_id, self._event(db, lease_id, event))
+            result = steering.annotate(db, lease_id, event, self._event(db, lease_id, event))
+            return control.annotate(db, lease_id, result)
 
     def _event(self, db, lease_id, event):
         row = self._lease(db, lease_id, event)
@@ -476,6 +479,8 @@ class Store:
         if kind == "failure" and not control.confirm_cancelled(db, row, event["failure"], now):
             self._fail(db, row, event["failure"], now)
         terminal = {"result": "review", "stopped": "cancelled"}
+        if kind == "steering_ack":
+            steering.acknowledge(db, row, event, now)
         if kind in terminal:
             db.execute("UPDATE tasks SET status = ? WHERE lease_id = ?", (terminal[kind], lease_id))
             if kind == "stopped":

@@ -23,6 +23,8 @@ pub struct Behavior {
     pub refuse_renew: bool,
     /// Unreachable: read each request, then close the connection unanswered.
     pub down: bool,
+    /// Attached, on every renew and progress answer, as `"steering"` (the hub repeats a message until it is acknowledged).
+    pub steering: Option<Value>,
 }
 
 pub struct FakeHub {
@@ -104,7 +106,11 @@ fn route(path: &str, body: &Value, beh: &Arc<Mutex<Behavior>>) -> (u16, Value) {
         if body["type"] == "renew" && beh.lock().unwrap().refuse_renew {
             return (409, json!({"detail": "Lease no longer active"}));
         }
-        return (200, json!({"accepted": true}));
+        let steering = beh.lock().unwrap().steering.clone();
+        return match steering {
+            Some(list) if matches!(body["type"].as_str(), Some("renew" | "progress")) => (200, json!({"accepted": true, "steering": list})),
+            _ => (200, json!({"accepted": true})),
+        };
     }
     if path.ends_with("/artifacts") {
         let content = body["content"].as_str().unwrap_or("");

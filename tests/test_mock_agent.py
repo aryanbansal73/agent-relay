@@ -188,3 +188,19 @@ def test_simulations(tmp_path):
     slept = run_agent(tmp_path, lease, simulate={"sleep_seconds": 1})
     assert time.monotonic() - started >= 1
     assert [line["type"] for line in slept] == ["progress", "progress", "progress", "result"]
+
+
+def test_steering_messages_written_during_the_run_are_reflected_once(tmp_path):
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({"attempt_id": "att1", "plan": {"adapter": "claude-code"}, "task": {},
+                               "simulate": {"sleep_seconds": 2}}))
+    process = subprocess.Popen([sys.executable, "-I", str(AGENT)], env={"RELAY_JOB": str(job)},
+                               stdout=subprocess.PIPE, text=True)
+    time.sleep(0.5)
+    line = json.dumps({"steering_message_id": "m1", "message": "do not touch tests/"}) + "\n"
+    (tmp_path / "steering.jsonl").write_text(line + '{"steering_message_id": "m2", "mess')  # a partial line is skipped
+    out, _ = process.communicate(timeout=30)
+    records = [json.loads(item) for item in out.splitlines()]
+    assert [r["text"] for r in records if r["type"] == "progress"].count("Mock agent received steering: do not touch tests/") == 1
+    result = records[-1]
+    assert result["type"] == "result" and result["evidence"] == "Steering received: do not touch tests/"

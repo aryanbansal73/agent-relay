@@ -671,3 +671,62 @@ def test_p3_auth_failure_and_budget_overrun_are_normalized(world, relay_worker, 
     assert "desktop-a/claude-code is rate limited until" in waiting["plan"]["reason"]
     assert "auth_failed" in waiting["plan"]["reason"]
     assert_secret_absent(secret, hub, json.dumps(done), worker.last_stderr)
+
+
+# ---------------------------------------------------------------- steering --
+
+
+def test_p5_owner_steers_a_running_mock_task_and_the_agent_receives_it(world, relay_worker, fixture_repo):
+    """Hub, worker, sandbox and agent: the message reaches /job/steering.jsonl and the task read says delivered."""
+    root, hub = world
+    repo, head = fixture_repo
+    worker = Worker(relay_worker, hub, root, projects={"parser-demo": repo}, keep_jobs=True,
+                    adapters=[mock("claude-code", simulate={"sleep_seconds": 15})])
+    worker.heartbeat()
+    current = hub.approve(hub.submit(task(base_commit=head, limits={"wall_seconds": 120}), "p5-steer"))
+    process = worker.popen("run-once")
+    task_id = current["task_id"]
+    assert e2e.wait_for(lambda: hub.plan(task_id)["status"] == "running", timeout=30)
+    sent = hub.owner.post(f"/v1/tasks/{task_id}/steer", json={"message": "do not touch tests/"})
+    assert sent.status_code == 200, sent.text
+    message_id = sent.json()["steering_message_id"]
+    assert e2e.wait_for(lambda: hub.plan(task_id)["steering"][0]["state"] != "pending", timeout=30)
+    assert hub.plan(task_id)["steering"] == [
+        {"steering_message_id": message_id, "message": "do not touch tests/", "state": "delivered"}]
+    out, err = process.communicate(timeout=90)
+    assert process.returncode == 0, err
+    done = hub.plan(task_id)
+    assert done["status"] == "review", done["events"]
+    acks = [e for e in done["events"] if e["type"] == "steering_ack"]
+    assert [(e["steering_message_id"], e["steering_status"]) for e in acks] == [(message_id, "delivered")]
+    # The agent read it from /job/steering.jsonl and said so in its result.
+    assert "do not touch tests/" in result_event(done)["progress"]
+    lines = (worker.job_dir(result_event(done)["attempt_id"]) / "job" / "steering.jsonl").read_text().splitlines()
+    assert [json.loads(line)["steering_message_id"] for line in lines] == [message_id]
+    assert done["task"]["allowed_actions"] == task(base_commit=head)["allowed_actions"]  # steering widened nothing
+
+
+def test_p5_steering_a_claude_code_task_is_reported_unsupported(world, relay_worker, base_dir, fixture_repo):
+    root, hub = world
+    repo, head = own_repo(root, fixture_repo)
+    claude, secret = fake_claude_adapter(base_dir, root)
+    worker = Worker(relay_worker, hub, root, projects={"parser-demo": repo}, adapters=[claude], keep_jobs=True)
+    worker.heartbeat()
+    body = task(base_commit=head, objective="Chat for a while [scenario:chatter] [seconds:10]",
+                allowed_adapters=["claude-code"], limits={"wall_seconds": 120})
+    current = hub.approve(hub.submit(body, "p5-steer-unsupported"))
+    process = worker.popen("run-once")
+    task_id = current["task_id"]
+    assert e2e.wait_for(lambda: hub.plan(task_id)["status"] == "running", timeout=30)
+    sent = hub.owner.post(f"/v1/tasks/{task_id}/steer", json={"message": "stop editing the lockfile"})
+    assert sent.status_code == 200, sent.text
+    assert e2e.wait_for(lambda: hub.plan(task_id)["steering"][0]["state"] != "pending", timeout=30)
+    assert hub.plan(task_id)["steering"][0]["state"] == "unsupported"
+    out, err = process.communicate(timeout=90)
+    assert process.returncode == 0, err
+    done = hub.plan(task_id)
+    assert done["status"] == "review", done["events"]  # the job was left running and finished normally
+    acks = [e for e in done["events"] if e["type"] == "steering_ack"]
+    assert [e["steering_status"] for e in acks] == ["unsupported"]
+    assert not (worker.job_dir(result_event(done)["attempt_id"]) / "job" / "steering.jsonl").exists()
+    assert_secret_absent(secret, hub, json.dumps(done))

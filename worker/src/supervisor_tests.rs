@@ -606,3 +606,50 @@ fn lease_refused_during_evidence_stops_the_run_and_sends_nothing_more() {
     assert_eq!(events.last().unwrap()["type"], "renew");
     assert!(!s.hub.artifacts().iter().any(|a| a["kind"] == "test_log"));
 }
+
+
+fn steering_acks(events: &[Value]) -> Vec<(String, String)> {
+    events.iter()
+        .filter(|e| e["type"] == "steering_ack")
+        .map(|e| (e["steering_message_id"].as_str().unwrap().to_string(), e["steering_status"].as_str().unwrap().to_string()))
+        .collect()
+}
+
+#[test]
+fn steering_reaches_the_mock_agent_and_each_message_is_acknowledged_once() {
+    let s = setup();
+    let mut t = fast();
+    t.renew_interval = Duration::from_millis(300);
+    let config = s.config(json!([{"adapter": "claude-code", "kind": "mock", "account_alias": "personal",
+                                  "simulate": {"sleep_seconds": 3}}]), true);
+    let w = worker(config, HostLauncher::default(), t);
+    // The fake hub repeats both messages on every answer, as the real hub does until it sees the acks.
+    s.hub.behavior.lock().unwrap().steering = Some(json!([
+        {"steering_message_id": "m1", "message": "ignore the flaky test"},
+        {"steering_message_id": "m2", "message": "do not touch tests/"},
+    ]));
+    let r = run(&w, claim(s.task(&["read_inputs"], 120)));
+    let events = s.hub.events();
+    check_events(&events, true);
+    assert_eq!(steering_acks(&events), [("m1".into(), "delivered".into()), ("m2".into(), "delivered".into())]);
+    let file = std::fs::read_to_string(r.job_dir.join("job/steering.jsonl")).unwrap();
+    let lines: Vec<Value> = file.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 2, "{file}");
+    assert_eq!(lines[0]["steering_message_id"], "m1");
+    assert_eq!(lines[1]["message"], "do not touch tests/");
+    // The agent saw them (its final progress line reflects them).
+    let last = events.last().unwrap();
+    assert!(last["progress"].as_str().unwrap().contains("do not touch tests/"), "{last}");
+}
+
+#[test]
+fn adapters_that_cannot_take_mid_run_input_answer_unsupported() {
+    let s = setup();
+    let w = worker(s.fake_claude("fake-stubborn.sh"), HostLauncher::default(), fast());
+    s.hub.behavior.lock().unwrap().steering = Some(json!([{"steering_message_id": "m1", "message": "stop editing the lockfile"}]));
+    let r = run(&w, claim(s.task(&["read_inputs", "run_scoped_tests"], 3)));
+    let events = s.hub.events();
+    check_events(&events, true);
+    assert_eq!(steering_acks(&events), [("m1".into(), "unsupported".into())]);
+    assert!(!r.job_dir.join("job/steering.jsonl").exists());
+}

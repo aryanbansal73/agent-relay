@@ -10,7 +10,9 @@ stdout, reproducing relay/worker.py's mock behavior:
   relay.worker._handoff, using the memory API through $HTTP_PROXY with the
   lease-bound $RELAY_LEASE_TOKEN,
 - `simulate` from job.json: `rate_limited` prints a rate-limit failure,
-  `sleep_seconds` prints two progress lines and then sleeps.
+  `sleep_seconds` prints two progress lines and then sleeps. While it sleeps it polls
+  steering.jsonl next to job.json (/job/steering.jsonl, written by the supervisor) and reflects
+  each new steering message in a progress line and in the final progress text.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -93,6 +95,44 @@ def handoff(job):
     raise ValueError("No parser handoff from another adapter at this revision")
 
 
+class Steering:
+    """Reads steering.jsonl beside job.json; each message is reported once, in arrival order."""
+
+    def __init__(self, job_path):
+        self.path = Path(job_path).parent / "steering.jsonl"
+        self.seen = set()
+        self.messages = []
+
+    def poll(self):
+        try:
+            lines = self.path.read_text().splitlines()
+        except (OSError, ValueError):
+            return []
+        fresh = []
+        for line in lines:
+            try:
+                record = json.loads(line)
+                key, text = record["steering_message_id"], str(record["message"])[:500]
+            except (ValueError, KeyError, TypeError):
+                continue  # a partly written line is read again on the next poll
+            if key not in self.seen:
+                self.seen.add(key)
+                self.messages.append(text)
+                fresh.append(text)
+        return fresh
+
+    def sleep(self, seconds):
+        """Sleep, reflecting steering messages as they arrive."""
+        end = time.monotonic() + seconds
+        while True:
+            for text in self.poll():
+                emit({"type": "progress", "text": f"Mock agent received steering: {text}"})
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(0.2, left))
+
+
 def main():
     job_path = os.environ.get("RELAY_JOB", "/job/job.json")
     try:
@@ -103,6 +143,7 @@ def main():
               "detail": f"Cannot read the job: {type(exc).__name__}"})
         return 1
 
+    steering = Steering(job_path)
     simulate = job.get("simulate") or {}
     limited = simulate.get("rate_limited")
     if limited:
@@ -114,11 +155,15 @@ def main():
     if simulate.get("sleep_seconds"):
         emit({"type": "progress", "text": "Mock agent started a long run"})
         emit({"type": "progress", "text": "Mock agent is still working"})
-        time.sleep(float(simulate["sleep_seconds"]))
+        steering.sleep(float(simulate["sleep_seconds"]))
+    steering.poll()
 
-    emit({"type": "progress", "text": f"Mock {adapter} read the job"})
+    received = f"; steering received: {' | '.join(steering.messages)}" if steering.messages else ""
+    emit({"type": "progress", "text": f"Mock {adapter} read the job{received}"[:500]})
     result = {"type": "result", "outcome": "no_change",
               "handoff_id": handoff_identity(adapter, attempt_id), "usage": ZERO_USAGE}
+    if steering.messages:
+        result["evidence"] = f"Steering received: {' | '.join(steering.messages)}"[:500]
     if job.get("task", {}).get("pipeline") == "parser-handoff":
         try:
             handoff_id, evidence = handoff(job)
