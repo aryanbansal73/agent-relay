@@ -71,7 +71,7 @@ def fixture_repo(path):
 
 
 def has_commit(repo, commit):
-    return subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{commit}^{{commit}}"],
+    return subprocess.run(["git", "-c", "safe.directory=*", "-C", str(repo), "cat-file", "-e", f"{commit}^{{commit}}"],
                           capture_output=True).returncode == 0
 
 
@@ -241,6 +241,8 @@ def build_worker(base):
     else:
         cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
         if not Path(cargo).exists():
+            if os.environ.get("RELAY_REQUIRE_SANDBOX"):
+                raise RuntimeError("cargo is not installed")
             return None, "cargo is not installed"
         manifest = ROOT / "worker" / "Cargo.toml"
         build = subprocess.run([cargo, "build", "--quiet", "--manifest-path", str(manifest)],
@@ -259,7 +261,10 @@ def build_worker(base):
     if out.returncode:
         raise RuntimeError(f"relay-worker probe failed: {out.stderr}")
     if json.loads(out.stdout)["sandbox"] != "os_native":
-        return None, f"the sandbox is unavailable on this host (user namespaces?): {out.stderr.strip()}"
+        reason = f"the sandbox is unavailable on this host (user namespaces?): {out.stderr.strip()}"
+        if os.environ.get("RELAY_REQUIRE_SANDBOX"):
+            raise RuntimeError(reason)
+        return None, reason
     return binary, None
 
 

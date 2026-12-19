@@ -209,7 +209,10 @@ def test_unsupported_isolation_blocks_dispatch(world, relay_worker, fixture_repo
 @pytest.fixture
 def p2(world, relay_worker):
     if not e2e.has_commit(e2e.ROOT, e2e.HANDOFF_COMMIT):
-        pytest.skip(f"this checkout lacks {e2e.HANDOFF_COMMIT}; fetch full history (fetch-depth: 0)")
+        reason = f"this checkout lacks {e2e.HANDOFF_COMMIT}; fetch full history (fetch-depth: 0)"
+        if os.environ.get("RELAY_REQUIRE_SANDBOX"):
+            pytest.fail(reason)
+        pytest.skip(reason)
     worker = worker_for(world, relay_worker, projects={"parser-demo": e2e.ROOT, "parser-alt": e2e.ROOT},
                         adapters=[mock("claude-code"), mock("codex")])
     worker.heartbeat()
