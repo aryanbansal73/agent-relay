@@ -107,7 +107,7 @@ class Gateway:
         conn = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEADER_BYTES)
         try:
             while True:
-                request, body = await self._read_request(conn, reader)
+                request, body = await self._read_request(conn, reader, writer)
                 if request is None:
                     break
                 if body is None:
@@ -144,7 +144,7 @@ class Gateway:
             except Exception:
                 pass
 
-    async def _read_request(self, conn, reader):
+    async def _read_request(self, conn, reader, writer):
         request, chunks, size = None, [], 0
         while True:
             event = conn.next_event()
@@ -161,6 +161,8 @@ class Gateway:
                 return None, None
             if isinstance(event, h11.Request):
                 request = event
+                if conn.they_are_waiting_for_100_continue:
+                    writer.write(conn.send(h11.InformationalResponse(status_code=100, headers=[])))
             elif isinstance(event, h11.Data):
                 size += len(event.data)
                 if size > MAX_BODY_BYTES:

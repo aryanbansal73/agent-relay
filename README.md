@@ -37,6 +37,35 @@ Stop the server with Ctrl+C. The loopback hub keeps SQLite state and separate CL
 
 Run `python -m pytest -q` for the prototype tests. See [benchmark instructions](benchmarks/README.md) for the deliberately failing inputs.
 
+## Pair a second machine
+
+A worker on another machine connects to a separate mutual TLS listener and gets its own device certificate. See the [pairing protocol](docs/pairing-protocol.md). On the hub, start both listeners. Use an address the worker can reach, ideally on a private network such as a tailnet, and grant workers only that port.
+
+```sh
+python -m relay serve --worker-listen 100.64.0.5:8766
+```
+
+The first `serve` creates the hub CA in `.relay/ca/` and prints the hub fingerprint. In a second terminal, create a pairing code for the worker's ID. It is valid for 10 minutes and works once.
+
+```sh
+python -m relay pair desktop-b
+```
+
+On the worker, set `hub_url` in `worker.json` to the printed `worker_url` and run the command `pair` printed:
+
+```sh
+relay-worker enroll --config worker.json --code CODE --hub-fingerprint FP
+```
+
+The worker prints a device fingerprint and an enrollment ID. Back on the hub, check that the fingerprint matches before you approve:
+
+```sh
+python -m relay devices
+python -m relay devices approve ENROLLMENT_ID DEVICE_FINGERPRINT
+```
+
+Use `devices reject ENROLLMENT_ID` to refuse an enrollment and `devices revoke desktop-b` to cut a device off. Revocation expires its running leases at once. Safe tasks are re-planned and need approval again if their worker changes. A task that may have written project memory waits as `uncertain` until you resolve it with `python -m relay reconcile TASK_ID` (shows its handoffs and a digest) and `python -m relay reconcile TASK_ID DIGEST retry` or `fail`.
+
 ## A task from start to finish
 
 Suppose you ask, “Investigate the failing parser test, fix it and have another agent review the patch.”

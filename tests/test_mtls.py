@@ -267,3 +267,10 @@ def test_malformed_http_is_answered_and_closed(hub):
         response = client.post("/v1/enroll", content=b"x" * (9 * 1024 * 1024),
                                headers={"content-type": "application/json"})
         assert response.status_code == 413
+    with raw_tls(hub, hub.client_context(), "relay-hub") as tls:
+        body = b'{"code": "x", "csr_pem": "y"}'
+        tls.sendall(b"POST /v1/enroll HTTP/1.1\r\nHost: relay-hub\r\nContent-Type: application/json\r\n"
+                    b"Expect: 100-continue\r\nContent-Length: %d\r\n\r\n" % len(body))
+        assert tls.recv(100).startswith(b"HTTP/1.1 100")
+        tls.sendall(body)
+        assert b"403 Forbidden" in tls.recv(1000)

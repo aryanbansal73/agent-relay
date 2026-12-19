@@ -30,7 +30,8 @@ class _RedactIds(logging.Filter):
 
     def filter(self, record):
         if isinstance(record.args, tuple):
-            record.args = tuple(re.sub(r"[0-9a-f]{32}", "<id>", a) if isinstance(a, str) else a
+            record.args = tuple(re.sub(r"(/enroll(?:ments)?/)[0-9a-f]{32}", r"\1<id>", a)
+                                if isinstance(a, str) else a
                                 for a in record.args)
         return True
 

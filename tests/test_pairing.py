@@ -21,6 +21,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from pairing_kit import Hub, csr_pem, key_pem, new_key
 from relay.ca import CA, spki_fingerprint
+from relay.gateway import reloader, server_context
 
 
 @pytest.fixture
@@ -205,7 +206,10 @@ def test_server_certificate_identity_and_reissue(tmp_path):
     # A new listen host or fewer than 30 days left reissues it, keeping the same CA.
     assert ca.ensure_server(["10.0.0.7"])
     later = CA(tmp_path / "ca", clock=lambda: time.time() + 61 * 86400)
-    assert later.ensure_server(["10.0.0.7"]) and later.hub_fingerprint == ca.hub_fingerprint
+    context = server_context(ca, ["10.0.0.7"])
+    reload = reloader(later, context, ["10.0.0.7"])
+    assert reload() and not reload()  # The running listener picks up the reissued certificate.
+    assert later.hub_fingerprint == ca.hub_fingerprint
 
 
 def free_port():
