@@ -106,6 +106,7 @@ class Store:
     def __init__(self, path, *, clock=None, routed=False):
         self._now = clock or (lambda: time())
         self._routed = routed
+        self.traces = None  # relay.traces.Traces, attached by install_traces
         self._lock = Lock()
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -197,11 +198,16 @@ class Store:
             self._refresh(db)
             return cursor.rowcount
 
+    def _span(self, task_id, name, **fields):
+        if self.traces is not None:
+            self.traces.record(task_id, name, **fields)
+
     def _assign(self, db, task_id, task, plan, version):
         db.execute("""
             UPDATE tasks SET plan = ?, version = ?, digest = ?, worker_id = ?, status = ?
             WHERE task_id = ?
         """, (*_assignment(task_id, task, plan, version), task_id))
+        self._span(task_id, "plan", version=version, worker=plan.get("worker_id"), adapter=plan.get("adapter"))
 
     def _refresh(self, db):
         """Re-plan every task that waits in queued with no worker. An identical plan is kept."""
@@ -267,6 +273,8 @@ class Store:
                 INSERT INTO tasks (task_id, submission_key, task, plan, version, digest, worker_id, status)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (task_id, key, _json(task), *_assignment(task_id, task, plan, 1)))
+            self._span(task_id, "submit", key=key)
+            self._span(task_id, "plan", version=1, worker=plan.get("worker_id"), adapter=plan.get("adapter"))
             return self._read(db, task_id)
 
     def replan(self, task_id, plan):
@@ -281,6 +289,8 @@ class Store:
                 UPDATE tasks SET plan = ?, version = ?, digest = ?, worker_id = ?, status = ?
                 WHERE task_id = ?
             """, (*assignment, task_id))
+            self._span(task_id, "plan", version=current["version"] + 1, worker=plan.get("worker_id"),
+                       adapter=plan.get("adapter"))
             return self._read(db, task_id)
 
     def decide(self, task_id, digest, decision):
@@ -296,6 +306,7 @@ class Store:
             else:
                 raise ValueError("Decision not allowed in current state")
             db.execute("UPDATE tasks SET status = ? WHERE task_id = ?", (status, task_id))
+            self._span(task_id, "decision", decision=decision, status=status)
             return self._read(db, task_id)
 
     def _claimable(self, db, worker_id):
@@ -335,7 +346,7 @@ class Store:
                 WHERE task_id = ?
             """, (lease_id, attempt_id, expires, deadline, row["task_id"]))
             db.execute("INSERT INTO leases VALUES (?, ?, ?, ?)", (lease_id, row["task_id"], attempt_id, worker_id))
-            return {
+            lease = {
                 "lease_id": lease_id,
                 "attempt_id": attempt_id,
                 "task": task,
@@ -343,6 +354,9 @@ class Store:
                 "task_id": row["task_id"],
                 "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
             }
+            if self.traces is not None:  # adds trace_id and traceparent
+                lease.update(self.traces.claim(row["task_id"], attempt_id, worker_id))
+            return lease
 
     def _lease(self, db, lease_id, event=None):
         """The task row holding a current lease. A superseded lease only replays its own events."""
@@ -397,6 +411,8 @@ class Store:
                 raise ValueError("patch_digest was not uploaded as a patch artifact on this attempt")
             db.execute("INSERT INTO events VALUES (?, ?, ?)", (lease_id, seq, body))
             kind = event["type"]
+            self._span(row["task_id"], "event", worker=row["worker_id"], attempt=row["attempt_id"],
+                       start=event["sent_at"], type=kind, seq=seq)
             if kind == "renew":
                 expires = min(now + LEASE_SECONDS, row["deadline"])
                 db.execute("UPDATE tasks SET expires = ? WHERE lease_id = ?", (expires, lease_id))
@@ -446,6 +462,8 @@ class Store:
             if existing is None:
                 db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?)",
                            (row["task_id"], row["attempt_id"], digest, kind, content))
+                self._span(row["task_id"], "artifact", worker=row["worker_id"], attempt=row["attempt_id"],
+                           kind=kind, digest=digest)
             elif existing["kind"] != kind:
                 raise ValueError(f"Artifact already uploaded on this attempt as {existing['kind']}")
             return {"digest": digest, "bytes": len(body)}
