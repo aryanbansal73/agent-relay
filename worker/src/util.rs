@@ -195,3 +195,77 @@ mod tests {
         assert_eq!(truncate_bytes("abc", 10), "abc");
     }
 }
+
+/// Read a regular file at `rel` under `root` that an untrusted program may have
+/// written: every component is opened with `O_NOFOLLOW` (so a symlink anywhere in
+/// the path is refused, not followed to a host file), the final file must be a
+/// regular file (a FIFO or device is refused before it can block the reader), and
+/// at most `max` bytes are read. Returns `None` for anything else.
+pub fn read_untrusted_file(root: &std::path::Path, rel: &std::path::Path, max: usize) -> Option<Vec<u8>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let open = |dirfd: libc::c_int, name: &[u8], flags: libc::c_int| -> Option<OwnedFd> {
+        let c = std::ffi::CString::new(name).ok()?;
+        // SAFETY: c is NUL-terminated; a non-negative result is a descriptor we now own.
+        let fd = unsafe { libc::openat(dirfd, c.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY) };
+        // SAFETY: fd is freshly returned by openat.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let mut names = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => names.push(n),
+            _ => return None,
+        }
+    }
+    let (last, dirs) = names.split_last()?;
+    let mut cur = open(libc::AT_FDCWD, root.as_os_str().as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    for d in dirs {
+        cur = open(cur.as_raw_fd(), d.as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    }
+    // O_NONBLOCK so opening a FIFO cannot hang; the fstat below refuses it anyway.
+    let fd = open(cur.as_raw_fd(), last.as_bytes(), libc::O_RDONLY | libc::O_NONBLOCK)?;
+    // SAFETY: zeroed stat is a valid out-buffer for fstat on our descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return None;
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::from(fd).take(max as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(test)]
+mod untrusted_read_tests {
+    use super::read_untrusted_file;
+    use std::path::Path;
+
+    #[test]
+    fn reads_regular_files_and_refuses_everything_else() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "host secret").unwrap();
+        std::fs::write(d.path().join("ok.txt"), "hello world").unwrap();
+        assert_eq!(read_untrusted_file(d.path(), Path::new("ok.txt"), 1000).unwrap(), b"hello world");
+        assert_eq!(read_untrusted_file(d.path(), Path::new("ok.txt"), 5).unwrap(), b"hello", "bounded read");
+        // A symlink to a host file, a symlinked directory, a FIFO, a directory, and escapes.
+        std::os::unix::fs::symlink(outside.path().join("secret"), d.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join("dirlink")).unwrap();
+        assert!(read_untrusted_file(d.path(), Path::new("link"), 1000).is_none());
+        assert!(read_untrusted_file(d.path(), Path::new("dirlink/secret"), 1000).is_none());
+        let fifo = std::ffi::CString::new(d.path().join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(read_untrusted_file(d.path(), Path::new("fifo"), 1000).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "a FIFO must not hang the reader");
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        assert!(read_untrusted_file(d.path(), Path::new("sub"), 1000).is_none());
+        for bad in ["../x", "/etc/passwd", "", "a/../ok.txt"] {
+            assert!(read_untrusted_file(d.path(), Path::new(bad), 1000).is_none(), "{bad}");
+        }
+        assert!(read_untrusted_file(d.path(), Path::new("missing"), 1000).is_none());
+    }
+}

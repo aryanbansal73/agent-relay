@@ -774,7 +774,9 @@ impl Worker {
         }
         if summary.report.is_none() {
             if let Some(rel) = &inv.report_file {
-                if let Ok(text) = std::fs::read_to_string(home.join(rel)) {
+                // $HOME is the agent's: never follow its symlinks or open its FIFOs on the host.
+                if let Some(bytes) = util::read_untrusted_file(&home, rel, MAX_ARTIFACT_BYTES) {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
                     if !text.trim().is_empty() {
                         summary.report = Some(util::truncate_bytes(&text, MAX_ARTIFACT_BYTES).to_string());
                     }
@@ -1227,7 +1229,7 @@ fn git_command(state_dir: &Path) -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-c", "protocol.file.allow=always"])
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=always"])
         .stdin(std::process::Stdio::null());
     cmd
 }
@@ -1241,9 +1243,46 @@ fn run_git(cmd: &mut Command, what: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Git before 2.45.1 has local-clone vulnerabilities (CVE-2024-32002 and relatives) that a
+/// hostile repository can use to run code on the host, so refuse to clone with it.
+///
+/// `RELAY_WORKER_ALLOW_OLD_GIT=1` overrides the check for hosts that cannot upgrade and only
+/// ever clone repositories they trust. It is deliberately an environment variable, not config
+/// a task or a hub could influence.
+fn require_modern_git(state_dir: &Path) -> Result<(), String> {
+    if std::env::var_os("RELAY_WORKER_ALLOW_OLD_GIT").is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    let text = run_git(git_command(state_dir).arg("--version"), "git --version")?;
+    if git_version_at_least(&text, (2, 45, 1)) {
+        Ok(())
+    } else {
+        Err(format!("{text} is too old: the worker needs git 2.45.1 or later to clone repositories safely (set RELAY_WORKER_ALLOW_OLD_GIT=1 only for repositories you fully trust)"))
+    }
+}
+
+fn git_version_at_least(text: &str, min: (u32, u32, u32)) -> bool {
+    let v: Vec<u32> = text.split_whitespace().nth(2).unwrap_or("").split('.').map_while(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()).collect();
+    let got = (v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0));
+    got >= min
+}
+
+#[cfg(test)]
+mod git_version_tests {
+    use super::git_version_at_least;
+    #[test]
+    fn compares_versions() {
+        for (t, ok) in [("git version 2.45.1", true), ("git version 2.47.3", true), ("git version 3.0.0", true), ("git version 2.45.0", false),
+            ("git version 2.39.2", false), ("git version 2.50.1 (Apple Git-155)", true), ("git version 2.45", false), ("garbage", false)] {
+            assert_eq!(git_version_at_least(t, (2, 45, 1)), ok, "{t}");
+        }
+    }
+}
+
 /// Host-side clone with hooks disabled, before any agent code runs. Returns
 /// the commit checked out.
 fn clone_checkout(src: &Path, work: &Path, base: Option<&str>, state_dir: &Path) -> Result<String, String> {
+    require_modern_git(state_dir)?;
     run_git(
         git_command(state_dir).args(["clone", "--quiet", "--no-hardlinks", "--no-checkout", "--"]).arg(src).arg(work),
         "git clone",

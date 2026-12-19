@@ -48,6 +48,11 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    // CI hosts may ship an older git than production requires; the check itself has its own test.
+    let version = Command::new("git").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if !super::git_version_at_least(&version, (2, 45, 1)) {
+        std::env::set_var("RELAY_WORKER_ALLOW_OLD_GIT", "1");
+    }
     let dir = tempfile::tempdir().unwrap();
     let hub = FakeHub::start();
     let (repo, commit) = make_repo(dir.path());
