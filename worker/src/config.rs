@@ -17,8 +17,14 @@ pub const MOCK_VERSION: &str = "0.0.0-synthetic";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub worker_id: String,
+    /// `http://127.0.0.1:<port>` (or localhost) with `token_file`: the hub on
+    /// this machine (phase 3). `https://<host>:<port>`: the hub's worker
+    /// listener over mutual TLS, identity in `state_dir/identity/` (phase 4).
     pub hub_url: String,
-    pub token_file: PathBuf,
+    /// The worker bearer token. Required with an `http://` hub URL and not
+    /// allowed with `https://`.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
     pub state_dir: PathBuf,
     #[serde(default = "one")]
     pub slots: u32,
@@ -230,15 +236,30 @@ impl Config {
         self.adapters.iter().find(|a| a.adapter == name)
     }
 
-    /// The hub as an egress destination (host:port), for memory access.
+    /// True for an `https://` hub URL (mutual TLS with a device certificate).
+    pub fn is_tls(&self) -> bool {
+        self.hub_url.starts_with("https://")
+    }
+
+    /// Where the device identity lives in TLS mode.
+    pub fn identity_paths(&self) -> crate::identity::IdentityPaths {
+        crate::identity::IdentityPaths::new(&self.state_dir)
+    }
+
+    /// The hub as host:port (in HTTP mode, the egress destination for memory access).
     pub fn hub_destination(&self) -> Result<Destination, String> {
-        let rest = self.hub_url.strip_prefix("http://").ok_or("hub_url must start with http://")?;
+        let rest = self
+            .hub_url
+            .strip_prefix("http://")
+            .or_else(|| self.hub_url.strip_prefix("https://"))
+            .ok_or("hub_url must start with http:// or https://")?;
         let authority = rest.split('/').next().unwrap_or("");
         Destination::parse(authority)
     }
 
     pub fn read_token(&self) -> Result<String, String> {
-        let raw = std::fs::read_to_string(&self.token_file)
+        let file = self.token_file.as_ref().ok_or("token_file is not configured (an https:// hub uses the device certificate)")?;
+        let raw = std::fs::read_to_string(file)
             .map_err(|e| format!("worker token file is unreadable: {}", e.kind()))?;
         let token = raw.trim().to_string();
         if token.is_empty() {
@@ -254,22 +275,33 @@ impl Config {
         if self.worker_id == "local-mock" {
             return Err("worker_id local-mock is reserved for the built-in Python mock worker".into());
         }
-        // Phase 3: the hub is on the same machine. TLS and remote hubs come with phase 4.
-        let hub = self.hub_destination()?;
-        if !is_loopback_host(&hub.host) {
-            return Err("hub_url must point at a loopback address in phase 3".into());
-        }
-        if !matches!(hub.host.as_str(), "127.0.0.1" | "localhost") {
-            return Err("hub_url host must be 127.0.0.1 or localhost (the hub only trusts those Host headers)".into());
-        }
-        let rest = &self.hub_url["http://".len()..];
-        if rest.contains('@') || rest.trim_end_matches('/').contains('/') {
-            return Err("hub_url must be http://host:port with no path or user info".into());
-        }
-        for (name, path) in [("token_file", &self.token_file), ("state_dir", &self.state_dir)] {
-            if !path.is_absolute() {
-                return Err(format!("{name} must be an absolute path"));
+        if self.is_tls() {
+            // Phase 4: the hub's worker listener on any host, mutual TLS.
+            validate_https_hub_url(&self.hub_url)?;
+            if self.token_file.is_some() {
+                return Err("token_file is not used with an https:// hub_url (the worker authenticates with its device certificate)".into());
             }
+        } else {
+            // Phase 3: the hub is on the same machine, bearer token over loopback HTTP.
+            let hub = self.hub_destination()?;
+            if !is_loopback_host(&hub.host) {
+                return Err("an http:// hub_url must point at a loopback address; use https:// for a remote hub".into());
+            }
+            if !matches!(hub.host.as_str(), "127.0.0.1" | "localhost") {
+                return Err("hub_url host must be 127.0.0.1 or localhost (the hub only trusts those Host headers)".into());
+            }
+            let rest = &self.hub_url["http://".len()..];
+            if rest.contains('@') || rest.trim_end_matches('/').contains('/') {
+                return Err("hub_url must be http://host:port with no path or user info".into());
+            }
+            match &self.token_file {
+                None => return Err("token_file is required with an http:// hub_url".into()),
+                Some(p) if !p.is_absolute() => return Err("token_file must be an absolute path".into()),
+                Some(_) => {}
+            }
+        }
+        if !self.state_dir.is_absolute() {
+            return Err("state_dir must be an absolute path".into());
         }
         if self.slots == 0 || self.slots > 64 {
             return Err("slots must be between 1 and 64".into());
@@ -323,6 +355,39 @@ fn check_ro_path(p: &Path) -> Result<(), String> {
         return Err(format!("read-only path {s} is not allowed"));
     }
     Ok(())
+}
+
+/// `https://host:port` with no user info, path, query or fragment. `host` is
+/// a DNS name or an IP literal (IPv6 in brackets); the port is required.
+fn validate_https_hub_url(url: &str) -> Result<(), String> {
+    let shape = "an https:// hub_url must be https://host:port with no path, query or user info";
+    let rest = url.strip_prefix("https://").ok_or(shape)?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@', '\\']) || authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(shape.into());
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, p) = v6.split_once("]:").ok_or(shape)?;
+        h.parse::<std::net::Ipv6Addr>().map_err(|_| format!("{shape}: bad IPv6 literal"))?;
+        (h, p)
+    } else {
+        let (h, p) = authority.rsplit_once(':').ok_or_else(|| format!("{shape}: the port is required"))?;
+        let dns_ok = !h.is_empty()
+            && h.len() <= 253
+            && h.split('.').all(|l| {
+                !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-')
+                    && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !dns_ok && h.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!("{shape}: bad host"));
+        }
+        (h, p)
+    };
+    let _ = host;
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 && !port.starts_with('+') => Ok(()),
+        _ => Err(format!("{shape}: bad port")),
+    }
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -478,7 +543,9 @@ pub(crate) mod tests {
             ("reserved", Box::new(|v| v["worker_id"] = "local-mock".into())),
             ("slug", Box::new(|v| v["worker_id"] = "Desktop A".into())),
             ("loopback", Box::new(|v| v["hub_url"] = "http://10.0.0.2:8765".into())),
-            ("http://", Box::new(|v| v["hub_url"] = "https://127.0.0.1:8765".into())),
+            ("token_file is not used", Box::new(|v| v["hub_url"] = "https://127.0.0.1:8766".into())),
+            ("token_file is required", Box::new(|v| v.as_object_mut().unwrap().remove("token_file").map(|_| ()).unwrap())),
+            ("http:// or https://", Box::new(|v| v["hub_url"] = "ftp://127.0.0.1:8765".into())),
             ("no path", Box::new(|v| v["hub_url"] = "http://127.0.0.1:8765/v1".into())),
             ("loopback address", Box::new(|v| v["adapters"][2]["endpoint"] = "192.168.1.5:11434".into())),
             ("loopback address", Box::new(|v| v["adapters"][2]["endpoint"] = "ollama.example.com:11434".into())),
@@ -500,6 +567,41 @@ pub(crate) mod tests {
             let err = with(edit).expect_err(want);
             assert!(err.contains(want), "expected {want:?} in {err:?}");
         }
+    }
+
+    fn tls(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Config, String> {
+        with(|v| {
+            v.as_object_mut().unwrap().remove("token_file");
+            v["hub_url"] = "https://relay-hub.tail1234.ts.net:8766".into();
+            edit(v);
+        })
+    }
+
+    #[test]
+    fn https_hub_urls_use_the_device_identity() {
+        let c = tls(|_| {}).unwrap();
+        assert!(c.is_tls());
+        assert!(c.token_file.is_none());
+        assert_eq!(c.hub_destination().unwrap(), Destination { host: "relay-hub.tail1234.ts.net".into(), port: 8766 });
+        assert_eq!(c.identity_paths().key, Path::new("/home/me/.local/state/relay-worker/identity/key.pem"));
+        assert!(c.read_token().unwrap_err().contains("not configured"));
+        for ok in ["https://100.64.0.7:8766", "https://[fd7a:115c:a1e0::1]:8766", "https://127.0.0.1:8766/", "https://hub:1"] {
+            assert!(tls(|v| v["hub_url"] = ok.into()).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://hub", "https://hub:0", "https://hub:99999", "https://hub:+80", "https://hub:8766/v1",
+            "https://user@hub:8766", "https://hub:8766?x=1", "https://hub:8766#f", "https://:8766",
+            "https://hub_name:8766", "https://-hub:8766", "https://[::1:8766", "https://[nothex]:8766",
+            "https://hub name:8766", "https://hub\\x:8766",
+        ] {
+            let err = tls(|v| v["hub_url"] = bad.into()).expect_err(bad);
+            assert!(err.contains("https://host:port"), "{bad}: {err}");
+        }
+        let err = tls(|v| v["token_file"] = "/etc/relay/worker".into()).unwrap_err();
+        assert!(err.contains("token_file is not used"), "{err}");
+        // A non-loopback hub over plain HTTP is still refused.
+        let err = tls(|v| v["hub_url"] = "http://100.64.0.7:8765".into()).unwrap_err();
+        assert!(err.contains("loopback"), "{err}");
     }
 
     #[test]

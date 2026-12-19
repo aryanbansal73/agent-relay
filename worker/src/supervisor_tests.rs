@@ -100,7 +100,8 @@ fn claim(task: Value) -> Value {
     json!({
         "lease_id": "lease0001", "attempt_id": "att0001", "task_id": "task0001", "task": task,
         "plan": {"worker_id": "test-worker", "adapter": "claude-code", "reason": "test"},
-        "expires_at": "2026-12-19T08:00:00+00:00",
+        // The lease clock enforces expires_at, so tests get a lease far from expiry.
+        "expires_at": util::unix_to_rfc3339(util::now_unix() + 3600).unwrap(),
     })
 }
 

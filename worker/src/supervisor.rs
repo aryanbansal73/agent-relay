@@ -201,6 +201,8 @@ pub struct Worker {
     pub probes: BTreeMap<String, Probe>,
     pub state: StateStore,
     pub busy: AtomicU32,
+    /// Device certificate renewal (mutual TLS mode only).
+    pub renewer: Option<crate::renew::Renewer>,
 }
 
 impl Worker {
@@ -211,20 +213,51 @@ impl Worker {
         timings: Timings,
         sandbox: Result<(), String>,
     ) -> Self {
-        let redactor = Redactor::new();
-        redactor.add(&token);
         let hub = Hub::new(&config.hub_url, &token);
+        let w = Self::with_hub(config, hub, None, launcher, timings, sandbox);
+        w.redactor.add(&token);
+        w
+    }
+
+    /// A worker with a given hub client (mutual TLS mode passes its renewer).
+    pub fn with_hub(
+        config: Config,
+        hub: Hub,
+        renewer: Option<crate::renew::Renewer>,
+        launcher: Box<dyn Launcher>,
+        timings: Timings,
+        sandbox: Result<(), String>,
+    ) -> Self {
+        let redactor = Redactor::new();
         let scratch = config.state_dir.join("probe-home");
         let probes = config.adapters.iter().map(|a| (a.adapter.clone(), adapters::probe(a, &scratch))).collect();
         let state = StateStore::new(&config.state_dir);
-        Self { config, hub, launcher, redactor, timings, sandbox, probes, state, busy: AtomicU32::new(0) }
+        Self { config, hub, launcher, redactor, timings, sandbox, probes, state, busy: AtomicU32::new(0), renewer }
+    }
+
+    /// The hub client for a config: bearer token over loopback HTTP, or
+    /// mutual TLS with the enrolled device identity for an https:// hub.
+    pub fn connect(config: &Config) -> Result<(Hub, Option<crate::renew::Renewer>, Option<String>), String> {
+        if !config.is_tls() {
+            let token = config.read_token()?;
+            return Ok((Hub::new(&config.hub_url, &token), None, Some(token)));
+        }
+        let paths = config.identity_paths();
+        let id = crate::identity::Identity::load(&paths, &config.worker_id)?;
+        let hub = Hub::with_transport(crate::hub::Transport::tls(&config.hub_url, id.client_config()?));
+        let renewer = crate::renew::Renewer::new(paths, &config.worker_id, &id);
+        Ok((hub, Some(renewer), None))
     }
 
     /// Production constructor: real sandbox, real probe.
     pub fn from_config(config: Config) -> Result<Self, String> {
-        let token = config.read_token()?;
+        let (hub, renewer, token) = Self::connect(&config)?;
         let sandbox = crate::sandbox::probe().map_err(|e| e.to_string());
-        Ok(Self::new(config, token, Box::new(SandboxLauncher), Timings::default(), sandbox))
+        let w = Self::with_hub(config, hub, renewer, Box::new(SandboxLauncher), Timings::default(), sandbox);
+        if let Some(t) = token {
+            w.redactor.add(&t);
+        }
+        Ok(w)
     }
 
     fn log(&self, message: &str) {
@@ -288,7 +321,22 @@ impl Worker {
     }
 
     pub fn heartbeat(&self) -> Result<Value, HubError> {
+        self.renew_certificate();
         self.hub.heartbeat(&self.heartbeat_body())
+    }
+
+    /// Mutual TLS mode: renew the device certificate when less than a third
+    /// of its lifetime remains. Failures keep the current pair and are logged.
+    pub fn renew_certificate(&self) {
+        let Some(r) = &self.renewer else { return };
+        match r.maybe_renew(&self.hub.transport, util::now_unix()) {
+            Ok(crate::renew::Outcome::Renewed { not_after }) => self.log(&format!(
+                "renewed the device certificate; valid until {}",
+                util::unix_to_rfc3339(not_after).unwrap_or_default()
+            )),
+            Ok(_) => {}
+            Err(e) => self.log(&e),
+        }
     }
 
     // ------------------------------------------------------------ policy --
@@ -354,7 +402,9 @@ impl Worker {
 
     // ----------------------------------------------------------- prepare --
 
-    fn prepare(&self, claim: &Claim, task: &TaskView, adapter: &AdapterConfig, inv: &adapters::Invocation, uid: Option<u32>, gid: Option<u32>)
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(&self, claim: &Claim, task: &TaskView, adapter: &AdapterConfig, inv: &adapters::Invocation, memory_url: Option<&str>,
+        uid: Option<u32>, gid: Option<u32>)
         -> Result<(PathBuf, Option<String>), String> {
         let jobs = self.config.state_dir.join("jobs");
         std::fs::create_dir_all(&jobs).map_err(|e| format!("cannot create {}: {e}", jobs.display()))?;
@@ -386,8 +436,8 @@ impl Worker {
             "task": claim.task,
             "plan": claim.plan,
         });
-        if claim.memory_token.is_some() {
-            job_json["hub_url"] = json!(self.config.hub_url);
+        if let Some(url) = memory_url {
+            job_json["hub_url"] = json!(url);
         }
         match adapter.kind {
             AdapterKind::Mock => {
@@ -468,27 +518,34 @@ impl Worker {
         if let Some(t) = &claim.memory_token {
             self.redactor.add(t);
         }
+        self.hub.leases.track(&claim.lease_id, claim.expires_at.as_deref());
+        self.run_tracked(claim, started, &mut report);
+        self.hub.leases.forget(&report.lease_id);
+        report
+    }
+
+    fn run_tracked(&self, claim: Claim, started: Instant, report: &mut JobReport) {
         let mut events = LeaseEvents::new(&claim.lease_id, &claim.attempt_id);
         let refuse = |events: &mut LeaseEvents, report: &mut JobReport, detail: String| {
             let f = Failure::new(FailureCategory::SandboxViolation, false, detail);
             self.finish_failure(events, report, f, None);
         };
         if !util::is_safe_id(&claim.attempt_id) {
-            refuse(&mut events, &mut report, "The attempt id is not a safe identifier.".into());
-            return report;
+            refuse(&mut events, report, "The attempt id is not a safe identifier.".into());
+            return;
         }
         let task: TaskView = match serde_json::from_value(claim.task.clone()) {
             Ok(t) => t,
             Err(e) => {
-                refuse(&mut events, &mut report, format!("The task is malformed: {e}"));
-                return report;
+                refuse(&mut events, report, format!("The task is malformed: {e}"));
+                return;
             }
         };
         let adapter = match self.local_policy(&claim, &task) {
             Ok(a) => a.clone(),
             Err(detail) => {
-                refuse(&mut events, &mut report, detail);
-                return report;
+                refuse(&mut events, report, detail);
+                return;
             }
         };
 
@@ -503,22 +560,45 @@ impl Worker {
                     detail: detail.clone(),
                     credential_mtime: adapter.credential_mtime(),
                 });
-                self.finish_failure(&mut events, &mut report, Failure::new(FailureCategory::AuthFailed, false, detail), None);
-                return report;
+                self.finish_failure(&mut events, report, Failure::new(FailureCategory::AuthFailed, false, detail), None);
+                return;
             }
         };
         if let Some((_, secret)) = &credential {
             self.redactor.add(secret);
         }
+        // Memory access: in HTTP mode the agent reaches the hub through the
+        // egress proxy; in mutual TLS mode it reaches a loopback forwarder
+        // that holds the device identity, which stops with the job.
+        let mut forwarder = None;
         let memory_hub = match &claim.memory_token {
+            Some(token) if self.hub.transport.is_mtls() => {
+                match crate::memory_forward::Forwarder::start(self.hub.transport.clone(), token, self.hub.leases.clone(), &claim.lease_id) {
+                    Ok(f) => {
+                        let d = f.destination();
+                        forwarder = Some(f);
+                        Some(d)
+                    }
+                    Err(e) => {
+                        let f = Failure::new(FailureCategory::AdapterError, false, format!("Cannot start the memory forwarder: {e}"));
+                        self.finish_failure(&mut events, report, f, None);
+                        return;
+                    }
+                }
+            }
             Some(_) => match self.config.hub_destination() {
                 Ok(d) => Some(d),
                 Err(e) => {
-                    self.finish_failure(&mut events, &mut report, Failure::new(FailureCategory::AdapterError, false, e), None);
-                    return report;
+                    self.finish_failure(&mut events, report, Failure::new(FailureCategory::AdapterError, false, e), None);
+                    return;
                 }
             },
             None => None,
+        };
+        let memory_url = match (&claim.memory_token, &forwarder) {
+            (None, _) => None,
+            (Some(_), Some(f)) => Some(f.url()),
+            (Some(_), None) => Some(self.config.hub_url.clone()),
         };
         let prompt = render_prompt(&task);
         let ctx = adapters::InvocationContext {
@@ -531,11 +611,11 @@ impl Worker {
         let (uid, gid) = match self.mapped_ids() {
             Ok(ids) => ids,
             Err(e) => {
-                self.finish_failure(&mut events, &mut report, Failure::new(FailureCategory::AdapterError, false, e), None);
-                return report;
+                self.finish_failure(&mut events, report, Failure::new(FailureCategory::AdapterError, false, e), None);
+                return;
             }
         };
-        let (root, base) = match self.prepare(&claim, &task, &adapter, &inv, uid, gid) {
+        let (root, base) = match self.prepare(&claim, &task, &adapter, &inv, memory_url.as_deref(), uid, gid) {
             Ok(r) => r,
             Err(e) => {
                 let jobs = self.config.state_dir.join("jobs").join(&claim.attempt_id);
@@ -543,18 +623,18 @@ impl Worker {
                     force_remove(&jobs);
                 }
                 let f = Failure::new(FailureCategory::AdapterError, false, format!("Job preparation failed: {e}"));
-                self.finish_failure(&mut events, &mut report, f, None);
-                return report;
+                self.finish_failure(&mut events, report, f, None);
+                return;
             }
         };
         report.job_dir = root.clone();
 
-        self.run_prepared(&claim, &task, &adapter, inv, credential, &root, base, uid, gid, started, &mut events, &mut report);
+        self.run_prepared(&claim, &task, &adapter, inv, credential, &root, base, uid, gid, started, &mut events, report);
+        drop(forwarder);
 
         if !self.config.keep_jobs {
             force_remove(&root);
         }
-        report
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -801,7 +881,10 @@ impl Worker {
         events: &mut LeaseEvents,
     ) -> RunEnd {
         let t = &self.timings;
-        let mut last_renew = Instant::now();
+        // After a failed renewal, try again soon: the lease is lost if no
+        // renewal gets through before it expires.
+        let retry = (t.renew_interval / 4).min(Duration::from_secs(2));
+        let mut next_renew = Instant::now() + t.renew_interval;
         let mut last_progress: Option<Instant> = None;
         let mut pending: Option<String> = None;
         let mut eof = false;
@@ -810,16 +893,27 @@ impl Worker {
                 self.stop(job);
                 return RunEnd::Deadline;
             }
-            if last_renew.elapsed() >= t.renew_interval {
-                last_renew = Instant::now();
+            if self.hub.leases.is_lost(&events.lease_id) {
+                self.log(&format!(
+                    "lease {} expired without a successful renewal; stopping the job and discarding its results \
+                     (if the hub was reachable, check that this machine's clock agrees with the hub's)",
+                    events.lease_id
+                ));
+                self.stop(job);
+                return RunEnd::LeaseGone;
+            }
+            if Instant::now() >= next_renew {
                 let body = Value::Object(events.next("renew"));
                 match send_event(&self.hub, &events.lease_id.clone(), &body, 2) {
                     Err(HubError::LeaseGone(_)) => {
                         self.stop(job);
                         return RunEnd::LeaseGone;
                     }
-                    Err(e) => self.log(&format!("renew failed: {e}")),
-                    Ok(_) => {}
+                    Err(e) => {
+                        self.log(&format!("renew failed: {e}"));
+                        next_renew = Instant::now() + retry;
+                    }
+                    Ok(_) => next_renew = Instant::now() + t.renew_interval,
                 }
             }
             if pending.is_some() && last_progress.is_none_or(|p| p.elapsed() >= t.progress_interval) {

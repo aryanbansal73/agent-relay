@@ -9,6 +9,9 @@ fn usage() -> ExitCode {
            heartbeat  --config FILE   send one heartbeat to the hub\n\
            run-once   --config FILE   heartbeat, claim at most one lease and run it\n\
            serve      --config FILE   heartbeat and run leases until interrupted\n\
+           enroll     --config FILE --code CODE --hub-fingerprint sha256:HEX [--wait-seconds N] [--force]\n\
+           enroll     --config FILE --resume [--wait-seconds N]\n\
+                                      pair with a hub over TLS (https:// hub_url)\n\
            sandbox-exec --spec FILE   run a SandboxSpec (JSON) and stream its output (debugging and tests)\n\
            local-agent                in-sandbox agent loop for the local model adapter"
     );
@@ -26,6 +29,7 @@ fn main() -> ExitCode {
         "__sandbox-init" => relay_worker::sandbox::init_main(rest),
         "sandbox-exec" => relay_worker::sandbox::exec_main(rest),
         "local-agent" => relay_worker::local_agent::main(rest),
+        "enroll" => relay_worker::enroll::main(rest),
         "probe" | "heartbeat" | "run-once" | "serve" => relay_worker::supervisor::main(command, rest),
         _ => return usage(),
     };
