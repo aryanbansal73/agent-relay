@@ -7,11 +7,11 @@ This is the contract between the hub (`relay/`) and the Rust worker (`worker/`) 
 | Listener | Default | Who | Authentication |
 | --- | --- | --- | --- |
 | Owner | `127.0.0.1:8765`, plain HTTP, loopback only | Owner CLI, local workers | Owner bearer token. The phase 1-3 shared worker token keeps working here for workers on the hub machine. |
-| Worker | `--worker-listen HOST:PORT`, TLS 1.3, default `127.0.0.1:8766` | Remote workers | Mutual TLS with a device certificate issued by the hub CA, except the two enrollment routes, which use server-authenticated TLS and a pairing code. |
+| Worker | `--worker-listen HOST:PORT`, TLS 1.3, off unless the flag is given; a bare `--worker-listen` means `127.0.0.1:8766` | Remote workers | Mutual TLS with a device certificate issued by the hub CA, except the two enrollment routes, which use server-authenticated TLS and a pairing code. |
 
 The worker listener serves only `/v1/enroll`, `/v1/enroll/{enrollment_id}`, `/v1/devices/renew`, `/v1/workers/heartbeat`, `/v1/leases/claim`, `/v1/leases/{id}/events`, `/v1/leases/{id}/artifacts` and the `/v1/memory/*` routes. Owner routes answer 404 there. The owner listener never accepts device certificates.
 
-TLS is terminated by the hub process with the Python `ssl` module and certificates verified against the hub CA. The app learns the authenticated device only from the terminating layer, never from a client-supplied header. If the terminating layer forwards to the app internally it must strip any incoming copy of its identity header and authenticate the hop with a per-process random secret.
+TLS is terminated by the hub process with the Python `ssl` module and certificates verified against the hub CA. The app learns the authenticated device only from the terminating layer, never from a client-supplied header. If the terminating layer forwards to the app internally it must strip any incoming copy of its identity header and authenticate the hop with a per-process random secret. The hub's layer (`relay/gateway.py`) does not forward over a socket: it parses HTTP/1.1 itself and calls the worker app in process, passing the verified certificate in the ASGI scope next to a per-process seal object, so there is no hop or identity header to forge. It still strips incoming `X-Relay-*`, `X-Forwarded-*`, `X-Client-Cert*` and `X-SSL-*` headers.
 
 ## Hub CA and server identity
 
@@ -30,7 +30,7 @@ TLS is terminated by the hub process with the Python `ssl` module and certificat
 1. **Pairing code.** The owner runs `python -m relay pair WORKER_ID` (owner listener, `POST /v1/devices/pairing-codes` `{"worker_id"}`). The hub returns `{"code", "worker_id", "expires_at", "hub_fingerprint", "worker_url"}`. The code is 20 random base32 characters shown in groups of 4 (100 bits), valid for 10 minutes and usable once. The hub stores only its SHA-256. `worker_id` must be a slug, must not be `local-mock` and must not belong to an active device.
 2. **Request.** On the worker, `relay-worker enroll --config worker.json --code CODE --hub-fingerprint FP` generates the key locally (file mode 0600 in `state_dir/identity/`), builds a CSR with CN = `worker_id`, connects to `worker_url` trusting only a server whose chain ends at the CA with fingerprint `FP`, and sends `POST /v1/enroll` `{"code", "csr_pem"}`. The hub burns the code on first use, success or not. A reused, expired or unknown code, or a CSR whose CN differs from the code's `worker_id`, gets 403. The hub answers `{"enrollment_id", "device_fingerprint", "expires_at"}`, where `enrollment_id` is a random 128-bit secret and `device_fingerprint` is `sha256:` plus the hex SHA-256 of the CSR's SubjectPublicKeyInfo DER. The worker prints the device fingerprint and saves the enrollment ID.
 3. **Owner check.** The owner lists pending enrollments with `python -m relay devices` (`GET /v1/devices`) and approves one with `python -m relay devices approve ENROLLMENT_ID DEVICE_FINGERPRINT` (`POST /v1/devices/enrollments/{id}/decision` `{"decision": "approve" | "reject", "device_fingerprint"}`). A fingerprint mismatch is refused. Pending enrollments expire after 10 minutes.
-4. **Certificate pickup.** The worker polls `GET /v1/enroll/{enrollment_id}` over the pinned connection until it gets `{"status": "issued", "certificate_pem", "ca_pem"}`, `{"status": "rejected"}` or `{"status": "expired"}`. After pickup the enrollment ID stops working. The worker stores the certificate and the CA next to its key.
+4. **Certificate pickup.** The worker polls `GET /v1/enroll/{enrollment_id}` over the pinned connection until it gets `{"status": "issued", "certificate_pem", "ca_pem"}`, `{"status": "rejected"}` or `{"status": "expired"}`. While the owner has not decided it gets `{"status": "pending", "expires_at"}`. After pickup the enrollment ID stops working (404). The worker stores the certificate and the CA next to its key.
 
 ## Renewal and revocation
 
@@ -68,3 +68,44 @@ The in-sandbox agent cannot hold the device key. When a lease has a memory token
 - Keys are files with mode 0600, not OS keystore entries.
 - No CRL or OCSP. Revocation is enforced by the hub's own serial lookup on every request, which is sufficient because the hub is the only relying party.
 - One hub CA, no intermediate. Rotating the CA requires re-enrolling every worker.
+
+## Hub implementation notes
+
+Phase 4 hub code: `relay/ca.py`, `relay/devices.py`, `relay/gateway.py`, `relay/device_api.py` and `relay/reconcile.py`. These notes record choices the contract above left open, and the exact shapes the worker relies on.
+
+### Transport
+
+- TLS 1.3 only, HTTP/1.1 only. ALPN offers `http/1.1`; a client that offers no ALPN is accepted. No session tickets, so every connection presents and verifies its certificate again. Keep-alive is supported and the device check runs on every request, so a certificate that expires or is revoked stops working on an open connection too.
+- The server sends its certificate followed by the CA certificate. During enrollment the worker finds the certificate in that chain whose DER SHA-256 equals the pinned fingerprint, then verifies the server certificate against it. The server certificate has DNS SANs `relay-hub` and every non-IP listen host, IP SANs for IP literals (not `0.0.0.0`), EKU serverAuth only, and is reissued at startup and hourly when fewer than 30 days remain or a listen host is missing.
+- The server requests a client certificate but does not require one, because the two enrollment routes have none. A presented certificate that does not chain to the hub CA, has expired in real time or lacks clientAuth fails the handshake. In TLS 1.3 the client may only see this as an alert on its first read.
+- `serve --worker-url URL` sets the `worker_url` printed by `pair` (default `https://HOST:PORT` of `--worker-listen`). `pair` answers 409 while the worker listener is off.
+
+### Registry
+
+- The registry is a separate SQLite file, `hub.sqlite.devices.sqlite`, so the task queue keeps its own migrations. Revocation writes the registry first, so the device's certificates get 403 at once, and then expires its leases in `hub.sqlite`.
+- Pairing codes are accepted in any case, with or without the dashes. Only their SHA-256 is stored.
+- The hub signs the certificate when the owner approves, and the worker collects it once. A certificate not collected before the enrollment expires is revoked with its device, so the owner can pair that ID again.
+- Re-enrollment of a revoked worker ID refuses any key that was certified for that ID before (403).
+- Certificates are backdated by 5 minutes for clock skew, so `not_after - not_before` is 24 hours 5 minutes.
+
+### Status codes on the worker listener
+
+| Route | Success | Refusals |
+| --- | --- | --- |
+| `POST /v1/enroll` `{"code", "csr_pem"}` | 200 `{"enrollment_id", "worker_id", "device_fingerprint", "expires_at"}` | 403 unknown, used or expired code, CN mismatch, a key certified before, or an active device with that ID. 422 malformed CSR or a key other than EC P-256 (the code is still burned). |
+| `GET /v1/enroll/{enrollment_id}` | 200 with `status` `pending`, `issued`, `rejected` or `expired` | 404 unknown or already collected. |
+| `POST /v1/devices/renew` `{"csr_pem"}` | 200 `{"certificate_pem", "ca_pem"}` | 403 no, unknown, expired or revoked certificate, or a CSR CN that is not the device. 422 malformed CSR. |
+| `POST /v1/workers/heartbeat` | as in phase 3 | 403 as for renew, or a body `worker_id` that is not the certificate's. The stored heartbeat's `health.cert_expires_at` is the presented certificate's expiry. |
+| `POST /v1/leases/claim` | as in phase 3 | 403 as for heartbeat. |
+| `POST /v1/leases/{id}/events`, `.../artifacts` | as in phase 3 | 403 when the lease was not claimed by this device over the worker listener. 409 once the lease has expired. |
+| `POST /v1/memory/{search,artifact,handoffs}` | as in phase 2 | 403 when the memory token's lease was not claimed by this device. |
+| any other path | | 404, with or without a certificate. Requests carrying `Origin` get 403. |
+
+Errors are JSON `{"detail": "..."}`. On the owner listener the shared worker token is refused (403) for any worker ID that belongs to an enrolled device, active or revoked, so it cannot speak for a remote device.
+
+### Owner routes
+
+- `GET /v1/devices` answers `{"devices": [{"worker_id", "state", "device_fingerprint", "enrolled_at", "revoked_at", "last_seen", "cert_expires_at", "active_certificates": [{"serial", "not_after"}]}], "enrollments": [{"enrollment_id", "worker_id", "device_fingerprint", "status", "expires_at"}]}` with pending enrollments only.
+- The decision body's `device_fingerprint` is required to approve and optional to reject. A mismatch, or a decision on an enrollment that is not pending, gets 409.
+- `POST /v1/devices/{worker_id}/revoke` answers `{"worker_id", "state", "revoked_serials", "expired_leases", "replanned"}`. Besides expiring running leases, revocation drops the device's last heartbeat, so routing stops choosing it at once, and re-plans its queued and awaiting-approval tasks.
+- `GET /v1/tasks/{id}/reconcile` answers `{"task_id", "status", "attempt_id", "worker_id", "attempts", "max_attempts", "allowed_actions", "plan_digest", "handoffs", "digest"}` for any `uncertain` task and 409 otherwise. The digest covers the attempt, the plan digest and the handoffs, so removing a handoff makes an earlier digest stale. Safe tasks with no attempts left also stay `uncertain` and are resolved here. `retry` with no attempts left gets 409.

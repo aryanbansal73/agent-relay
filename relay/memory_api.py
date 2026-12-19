@@ -24,9 +24,13 @@ class Proposal(BaseModel):
     artifacts: dict[str, str]
 
 
-def install_memory(app, store, memory, owner):
+def install_memory(app, store, memory, owner, key=None):
+    """Install the memory tools. Pass the same key to serve them on several listeners.
+
+    With owner None the owner-only delete route is left out.
+    """
     # Restart invalidates outstanding tool credentials. Never expose the worker token to MCP.
-    key = secrets.token_bytes(32)
+    key = key or secrets.token_bytes(32)
 
     def token(lease_id):
         signature = hmac.digest(key, lease_id.encode(), "sha256").hex()
@@ -80,6 +84,9 @@ def install_memory(app, store, memory, owner):
             }
             handoff["sensitivity"] = task["classification"]
             return memory.propose(principal, project, handoff, body.artifacts)
+
+    if owner is None:
+        return token
 
     @app.delete("/v1/memory/{project}/{handoff_id}", dependencies=owner)
     def delete(project: str, handoff_id: str):

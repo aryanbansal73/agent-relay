@@ -17,6 +17,9 @@ from .store import Store, WorkerRefused
 from .worker import PROJECTS, MOCK_ADAPTERS
 from .memory import Memory
 from .memory_api import install_memory
+from .ca import CA
+from .device_api import HubContext, install_devices, refuse_device_ids_locally
+from .devices import Devices
 
 
 def schema(name):
@@ -58,10 +61,12 @@ class Upload(BaseModel):
     content: str
 
 
-def create_app(path, owner_token: str, worker_token: str, *, clock=None):
+def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None):
+    """The owner listener app. app.state.hub holds what relay.device_api.create_worker_app needs."""
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
     store = Store(path, clock=clock, routed=True)
+    devices = Devices(str(path) + ".devices.sqlite", CA(ca_dir or Path(path).parent / "ca"), clock=clock)
     memory_path = Path(str(path) + ".memory.sqlite")
     bootstrap = not memory_path.exists()
     memory = Memory(memory_path)
@@ -77,6 +82,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None):
         finally:
             store.close()
             memory.close()
+            devices.close()
 
     app = FastAPI(openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -92,7 +98,10 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None):
 
     owner = require(owner_token)
     worker = require(worker_token)
-    issue_token = install_memory(app, store, memory, owner)
+    hub = HubContext(store, memory, devices, secrets.token_bytes(32), worker_url)
+    app.state.hub = hub
+    issue_token = install_memory(app, store, memory, owner, key=hub.memory_key)
+    install_devices(app, hub, owner)
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):
@@ -134,10 +143,12 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None):
             raise HTTPException(422, "worker_id must be a slug")
         if body["worker_id"] == MOCK_WORKER["worker_id"]:
             raise HTTPException(422, "local-mock is reserved for the built-in mock worker")
+        refuse_device_ids_locally(hub, body["worker_id"])
         return {"accepted": True, "limits": store.heartbeat(body)}
 
     @app.post("/v1/leases/claim", dependencies=worker)
     def claim(body: Claim):
+        refuse_device_ids_locally(hub, body.worker_id)
         lease = store.claim(body.worker_id)
         if lease and lease["task"].get("pipeline") == "parser-handoff":
             lease["memory_token"] = issue_token(lease["lease_id"])

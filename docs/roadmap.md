@@ -45,9 +45,12 @@ Still open: the patch and review exit test needs real Claude Code and Codex runs
 
 Add owner authentication, device enrollment, mutual TLS, restricted network grants, heartbeats, certificate renewal and revocation. Exercise reconnects with different account aliases.
 
-- [ ] Reject reused pairing codes, unknown certificates and revoked devices. Verify direct worker-to-worker access fails.
-- [ ] Unplug one worker during a task. Its lease expires, execution stops and stale results are refused.
-- [ ] Reassign a safe task only after policy checks. Uncertain external effects require reconciliation.
+- [x] Hub: reject reused pairing codes, unknown certificates and revoked devices (`tests/test_pairing.py`, `tests/test_mtls.py`).
+- [ ] Rust worker: enroll, renew and stop on revocation against the hub. Verify direct worker-to-worker access fails.
+- [x] Hub: when a worker is unplugged during a task its lease expires and stale results are refused (`tests/test_reconcile.py`).
+- [ ] Rust worker: execution stops when the lease is lost, and nothing is sent for it afterwards.
+- [x] Reassign a safe task only after policy checks. Uncertain external effects require reconciliation (`tests/test_reconcile.py`).
+- [ ] Run the hub and a worker on separate networks over the restricted grant, with reconnects and different account aliases. The hub side of two aliased workers is covered in `tests/test_mtls.py`.
 
 ## 5. Ship the operator dashboard and routing controls
 

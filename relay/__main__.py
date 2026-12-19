@@ -1,7 +1,10 @@
 """Run from the checkout with python -m relay."""
 import argparse
+import asyncio
 import json
+import logging
 import os
+import re
 from pathlib import Path
 import secrets
 import sys
@@ -12,13 +15,83 @@ import uvicorn
 from .api import create_app
 from .worker import run_once
 
+DEFAULT_WORKER_LISTEN = "127.0.0.1:8766"
+
+
+def _listen(text):
+    host, sep, port = text.rpartition(":")
+    if not sep or not port.isdigit() or not host:
+        raise argparse.ArgumentTypeError("expected HOST:PORT")
+    return host.strip("[]"), int(port)
+
+
+class _RedactIds(logging.Filter):
+    """Keep enrollment IDs (bearer secrets for certificate pickup) out of the access log."""
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(re.sub(r"(/enroll(?:ments)?/)[0-9a-f]{32}", r"\1<id>", a)
+                                if isinstance(a, str) else a
+                                for a in record.args)
+        return True
+
+
+def serve(args, app):
+    from .ca import SERVER_NAME
+    from .device_api import create_worker_app
+    from .gateway import Gateway, reloader, server_context
+    from urllib.parse import urlsplit
+
+    hub = app.state.hub
+    ca = hub.devices.ca
+    hosts = []
+    if args.worker_listen:
+        host, port = args.worker_listen
+        hub.worker_url = args.worker_url or f"https://{f'[{host}]' if ':' in host else host}:{port}"
+        hosts = [host, urlsplit(hub.worker_url).hostname or SERVER_NAME]
+    ca.ensure_server(hosts)
+    logging.getLogger("uvicorn.access").addFilter(_RedactIds())
+
+    async def run():
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, proxy_headers=False))
+        gateway = None
+        if args.worker_listen:
+            context = server_context(ca, hosts)
+            gateway = await Gateway(create_worker_app(hub), context,
+                                    reload=reloader(ca, context, hosts)).start(*args.worker_listen)
+            print(f"Worker listener on {hub.worker_url} (TLS 1.3, mutual TLS). "
+                  f"Hub fingerprint {ca.hub_fingerprint}", file=sys.stderr, flush=True)
+        try:
+            await server.serve()
+        finally:
+            if gateway:
+                await gateway.close()
+
+    asyncio.run(run())
+
 
 def main():
     parser = argparse.ArgumentParser(prog="python -m relay")
     parser.add_argument("--port", default=8765, type=int)
     parser.add_argument("--state", type=Path, default=Path(".relay"))
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("serve")
+    serve_parser = commands.add_parser("serve")
+    serve_parser.add_argument("--worker-listen", type=_listen, nargs="?", const=_listen(DEFAULT_WORKER_LISTEN),
+                              metavar="HOST:PORT", help=f"start the mutual TLS worker listener "
+                                                        f"(default {DEFAULT_WORKER_LISTEN})")
+    serve_parser.add_argument("--worker-url", help="worker listener URL advertised in pairing codes")
+    commands.add_parser("pair").add_argument("worker_id")
+    devices = commands.add_parser("devices")
+    device_commands = devices.add_subparsers(dest="device_command")
+    approve = device_commands.add_parser("approve")
+    approve.add_argument("enrollment_id")
+    approve.add_argument("device_fingerprint")
+    device_commands.add_parser("reject").add_argument("enrollment_id")
+    device_commands.add_parser("revoke").add_argument("worker_id")
+    reconcile = commands.add_parser("reconcile")
+    reconcile.add_argument("task_id")
+    reconcile.add_argument("digest", nargs="?")
+    reconcile.add_argument("resolution", nargs="?", choices=("retry", "fail"))
     commands.add_parser("work")
     forget = commands.add_parser("forget")
     forget.add_argument("project")
@@ -44,7 +117,7 @@ def main():
                 pass
         app = create_app(state / "hub.sqlite", (state / "owner").read_text(),
                          (state / "worker").read_text())
-        uvicorn.run(app, host="127.0.0.1", port=args.port, proxy_headers=False)
+        serve(args, app)
         return
 
     role = "worker" if args.command == "work" else "owner"
@@ -61,12 +134,35 @@ def main():
                 response = client.delete(f"/v1/memory/{args.project}/{args.handoff_id}")
             elif args.command == "show":
                 response = client.get(f"/v1/tasks/{args.task_id}/plan")
+            elif args.command == "pair":
+                response = client.post("/v1/devices/pairing-codes", json={"worker_id": args.worker_id})
+            elif args.command == "devices":
+                if args.device_command is None:
+                    response = client.get("/v1/devices")
+                elif args.device_command == "revoke":
+                    response = client.post(f"/v1/devices/{args.worker_id}/revoke")
+                else:
+                    body = {"decision": args.device_command}
+                    if args.device_command == "approve":
+                        body["device_fingerprint"] = args.device_fingerprint
+                    response = client.post(f"/v1/devices/enrollments/{args.enrollment_id}/decision", json=body)
+            elif args.command == "reconcile":
+                if args.digest is None:
+                    response = client.get(f"/v1/tasks/{args.task_id}/reconcile")
+                elif args.resolution is None:
+                    parser.error("reconcile needs both DIGEST and retry or fail")
+                else:
+                    response = client.post(f"/v1/tasks/{args.task_id}/reconcile",
+                                           json={"digest": args.digest, "resolution": args.resolution})
             else:
                 response = client.post(f"/v1/tasks/{args.task_id}/decisions",
                                        json={"digest": args.digest, "decision": args.command})
             response.raise_for_status()
             result = response.json()
         print(json.dumps(result, indent=2))
+        if args.command == "pair":
+            print(f"On {result['worker_id']}, within 10 minutes run:\n  relay-worker enroll --config worker.json "
+                  f"--code {result['code']} --hub-fingerprint {result['hub_fingerprint']}", file=sys.stderr)
 
 
 if __name__ == "__main__":
