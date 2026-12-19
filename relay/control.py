@@ -38,21 +38,29 @@ def read_fields(db, row, status):
 def stop_task(store, task_id, digest):
     """Owner stop. A running task records a pending stop; any other live task is cancelled at once."""
     with store._transaction() as db:
-        current = store._read(db, task_id)
-        if current["digest"] != digest:
-            raise ValueError("Stale plan digest")
-        if current["stop"] is not None:
-            return current  # already requested or confirmed
-        status, now = current["status"], store._now()
-        if status == "running":
-            db.execute("UPDATE tasks SET stop_requested_at = ?, stop_state = 'pending' WHERE task_id = ?",
-                       (now, task_id))
-        elif status in ("awaiting_approval", "queued", "uncertain"):
-            db.execute("""UPDATE tasks SET status = 'cancelled', stop_requested_at = ?, stop_state = 'confirmed',
-                          stop_confirmed_at = ? WHERE task_id = ?""", (now, now, task_id))
-        else:
-            raise ValueError(f"Task is {status} and cannot be stopped")
-        return store._read(db, task_id)
+        return stop_in(store, db, task_id, digest)
+
+
+def stop_in(store, db, task_id, digest=None):
+    """stop_task inside a transaction. A digest of None skips the stale check (pipeline cascades)."""
+    from . import pipelines
+    current = store._read(db, task_id)
+    if digest is not None and current["digest"] != digest:
+        raise ValueError("Stale plan digest")
+    if current["stop"] is not None:
+        return current  # already requested or confirmed
+    status, now = current["status"], store._now()
+    if status == "pipeline":
+        pipelines.stop_parent(store, db, task_id)  # stops every live step, then the parent
+    elif status == "running":
+        db.execute("UPDATE tasks SET stop_requested_at = ?, stop_state = 'pending' WHERE task_id = ?",
+                   (now, task_id))
+    elif status in ("blocked", "awaiting_approval", "queued", "uncertain"):
+        db.execute("""UPDATE tasks SET status = 'cancelled', stop_requested_at = ?, stop_state = 'confirmed',
+                      stop_confirmed_at = ? WHERE task_id = ?""", (now, now, task_id))
+    else:
+        raise ValueError(f"Task is {status} and cannot be stopped")
+    return store._read(db, task_id)
 
 
 def annotate(db, lease_id, result):

@@ -81,7 +81,9 @@ async function tasksView() {
     t.plan.exclusions ? text(t.plan.exclusions) : "",
     t.status === "awaiting_approval" ? approvalButtons(t) : "",
     t.task.requires_approval ? text(t.task.requires_approval) : "",
-    t.children ? text(t.children) : (t.pipeline_steps ? text(t.pipeline_steps) : ""),
+    t.steps ? t.steps.map((s) => `${s.step_id}: ${s.status}`).join(", ")
+      : (t.step_id ? `step ${t.step_id} of ${t.parent_task_id.slice(0, 10)}` + (t.waiting ? ` (${t.waiting})` : "")
+        : (t.children ? text(t.children) : (t.pipeline_steps ? text(t.pipeline_steps) : ""))),
   ]);
   const pending = approvals.filter((a) => a.state === "pending");
   return [

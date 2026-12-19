@@ -9,7 +9,7 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import budgets, control, modes, policies, reconcile, routing
+from . import budgets, control, modes, pipelines, policies, reconcile, routing
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 4
@@ -152,6 +152,7 @@ class Store:
                 version = 3
             if version == 3:
                 _migrate_v4(db)
+            pipelines.ensure(db)  # IF NOT EXISTS tables: no schema-version bump
 
     def close(self):
         with self._lock:
@@ -188,6 +189,7 @@ class Store:
             "attempts": row["attempts"],
             "events": [json.loads(event["body"]) for event in events],
             **control.read_fields(db, row, status),
+            **pipelines.read_fields(db, task_id, status),
         }
 
     # Routing state: latest heartbeats, hub-side adapter limits and re-planning.
@@ -199,9 +201,13 @@ class Store:
     def _limits(self, db):
         return [dict(row) for row in db.execute("SELECT * FROM adapter_limits")]
 
-    def _route(self, db, task):
+    def _route(self, db, task, task_id=None):
         if task.get("mode") == "manual":
             return modes.MANUAL_WAIT  # the owner assigns a pair; the hub proposes nothing
+        if task_id:  # a pipeline step's must_differ_from removes adapters
+            task, why = pipelines.narrow(db, task_id, task)
+            if why:
+                return {"worker_id": None, "adapter": None, "reason": why}
         return routing.plan(task, self._fleet(db), self._limits(db), self._now())
 
     def _limit(self, db, worker_id, adapter, until, reason):
@@ -248,6 +254,7 @@ class Store:
         """Re-plan every task that waits in queued with no worker. An identical plan is kept."""
         control.confirm_expired(db, self._now())
         policies.settle(self, db)
+        pipelines.advance(self, db)
         if not self._routed:
             return
         # Expired leases turn uncertain; safe tasks with attempts left are re-planned (phase 4).
@@ -258,7 +265,7 @@ class Store:
         """).fetchall()
         for row in rows:
             task = json.loads(row["task"])
-            plan = self._route(db, task)
+            plan = self._route(db, task, row["task_id"])
             if plan != json.loads(row["plan"]):
                 self._assign(db, row["task_id"], task, plan, row["version"] + 1)
 
@@ -304,8 +311,12 @@ class Store:
                     raise ValueError("Idempotency key already used for a different task")
                 return self._read(db, row["task_id"])
             task_id = uuid4().hex
+            template = pipelines.lookup(db, task.get("pipeline"))
+            if template is not None:
+                pipelines.create(self, db, task_id, key, task, template)
+                return self._read(db, task_id)
             if plan is None:
-                plan = self._route(db, task)
+                plan = self._route(db, task, task_id)
             db.execute("""
                 INSERT INTO tasks (task_id, submission_key, task, plan, version, digest, worker_id, status)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -338,16 +349,21 @@ class Store:
             if current["digest"] != digest:
                 raise ValueError("Stale plan digest")
             status = current["status"]
-            if decision == "cancel" and status in ("awaiting_approval", "queued", "running"):
+            if status == "pipeline" and decision == "cancel":
+                pipelines.stop_parent(self, db, task_id)  # cancels or stops every step
+                self._span(task_id, "decision", decision=decision, status="cancelled")
+                return self._read(db, task_id)
+            if decision == "cancel" and status in ("blocked", "awaiting_approval", "queued", "running"):
                 status = "cancelled"
             elif status == "awaiting_approval" and decision in ("approve", "reject"):
-                status = "queued" if decision == "approve" else "cancelled"
+                status = pipelines.gate_decision(db, task_id, decision) or ("queued" if decision == "approve" else "cancelled")
             else:
                 raise ValueError("Decision not allowed in current state")
             db.execute("UPDATE tasks SET status = ? WHERE task_id = ?", (status, task_id))
             self._span(task_id, "decision", decision=decision, status=status)
             if decision == "approve":
                 db.execute("UPDATE tasks SET approved_by = 'owner' WHERE task_id = ?", (task_id,))
+            pipelines.advance(self, db)
             return self._read(db, task_id)
 
     def _claimable(self, db, worker_id):
@@ -361,7 +377,8 @@ class Store:
         for row in rows:
             task, plan = json.loads(row["task"]), json.loads(row["plan"])
             # The approved pair must still pass every check, so a limited adapter receives no lease.
-            if self._routed and not routing.eligible_pair(task, (worker_id, plan["adapter"]), fleet, limits, now):
+            narrowed, _ = pipelines.narrow(db, row["task_id"], task)
+            if self._routed and not routing.eligible_pair(narrowed, (worker_id, plan["adapter"]), fleet, limits, now):
                 continue
             waiting = budgets.claim_refusal(db, self.max_project_usd_per_day, task, fleet, worker_id,
                                             plan["adapter"], now)
@@ -480,6 +497,7 @@ class Store:
             db.execute("UPDATE tasks SET status = ? WHERE lease_id = ?", (terminal[kind], lease_id))
             if kind == "stopped":
                 control.confirm(db, row["task_id"], now)
+        pipelines.advance(self, db)
         return self._read(db, row["task_id"])
 
     def _fail(self, db, row, failure, now):
@@ -499,7 +517,7 @@ class Store:
         if not retry:
             db.execute("UPDATE tasks SET status = 'failed' WHERE task_id = ?", (row["task_id"],))
             return
-        new = self._route(db, task)
+        new = self._route(db, task, row["task_id"])
         if new == plan:
             # The approved pair is still the best eligible one, so its approval stands.
             db.execute("UPDATE tasks SET status = 'queued' WHERE task_id = ?", (row["task_id"],))
