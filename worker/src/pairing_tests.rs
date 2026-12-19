@@ -526,9 +526,9 @@ fn a_locally_lost_lease_sends_nothing_even_when_the_hub_answers() {
 /// sandbox's init).
 fn init_exe() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let bin = exe.parent().and_then(Path::parent).unwrap().join("relay-worker");
-    assert!(bin.exists(), "build the relay-worker binary first: {}", bin.display());
-    bin
+    // Cargo's build directory layout differs between versions: look upwards.
+    let bin = exe.ancestors().map(|d| d.join("relay-worker")).find(|b| b.is_file());
+    bin.expect("build the relay-worker binary first")
 }
 
 #[test]
