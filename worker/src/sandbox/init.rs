@@ -432,12 +432,21 @@ fn supervise(cfg: &InitConfig, listener: Option<TcpListener>) -> u8 {
     };
     let pid = child.id() as libc::pid_t;
     if let Some(l) = listener {
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || {
             for conn in l.incoming().flatten() {
+                use std::sync::atomic::Ordering::SeqCst;
+                // At most as many forwarded connections as the proxy will serve; the rest are closed.
+                if live.fetch_add(1, SeqCst) >= super::proxy::MAX_CONNS {
+                    live.fetch_sub(1, SeqCst);
+                    continue;
+                }
+                let live = live.clone();
                 std::thread::spawn(move || {
                     if let Ok(up) = UnixStream::connect(PROXY_SOCK) {
                         splice(conn, up, &[]);
                     }
+                    live.fetch_sub(1, SeqCst);
                 });
             }
         });

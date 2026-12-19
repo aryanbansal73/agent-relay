@@ -15,10 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_DENIED: usize = 64;
+/// Connections served at once per job; more are closed without a reply.
+pub(crate) const MAX_CONNS: usize = 64;
+/// The whole request head must arrive within this, however slowly it is sent.
+const HEAD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A bidirectional byte stream that can be cloned and half-closed.
 pub(crate) trait Duplex: Read + Write + Send + Sized + 'static {
@@ -38,6 +42,11 @@ impl Duplex for UnixStream {
 
 /// Copy a<->b until both directions finish. `to_b` is sent to b first.
 pub(crate) fn splice<A: Duplex, B: Duplex>(a: A, b: B, to_b: &[u8]) {
+    splice_limited(a, b, to_b, None)
+}
+
+/// `splice`, but at most `up_limit` bytes flow from a to b (then b's write side is closed).
+pub(crate) fn splice_limited<A: Duplex, B: Duplex>(a: A, b: B, to_b: &[u8], up_limit: Option<u64>) {
     let (Ok(mut a2), Ok(mut b2)) = (a.dup(), b.dup()) else { return };
     let mut b = b;
     if !to_b.is_empty() && b.write_all(to_b).is_err() {
@@ -45,7 +54,7 @@ pub(crate) fn splice<A: Duplex, B: Duplex>(a: A, b: B, to_b: &[u8]) {
     }
     let up = std::thread::spawn(move || {
         let mut a = a;
-        let _ = io::copy(&mut a, &mut b);
+        let _ = io::copy(&mut Read::by_ref(&mut a).take(up_limit.unwrap_or(u64::MAX)), &mut b);
         b.shut(Shutdown::Write);
     });
     let _ = io::copy(&mut b2, &mut a2);
@@ -89,8 +98,14 @@ impl Proxy {
                 }
                 let Ok(conn) = conn else { continue };
                 let id = s.next.fetch_add(1, Ordering::SeqCst);
-                if let Ok(c) = conn.try_clone() {
-                    s.conns.lock().unwrap().insert(id, c);
+                {
+                    let mut conns = s.conns.lock().unwrap();
+                    if conns.len() >= MAX_CONNS {
+                        continue; // over the cap: dropping `conn` closes it
+                    }
+                    if let Ok(c) = conn.try_clone() {
+                        conns.insert(id, c);
+                    }
                 }
                 let s2 = s.clone();
                 std::thread::spawn(move || {
@@ -137,8 +152,7 @@ fn respond(c: &mut UnixStream, status: &str) {
 }
 
 fn handle(mut client: UnixStream, s: &Shared) {
-    let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
-    let Ok((head, rest)) = read_head(&mut client) else {
+    let Ok((head, rest)) = read_head(&mut client, Instant::now() + HEAD_DEADLINE) else {
         record(s, "invalid-request".into());
         return respond(&mut client, "403 Forbidden");
     };
@@ -151,11 +165,18 @@ fn handle(mut client: UnixStream, s: &Shared) {
         }
     };
     let dest = match &req {
-        Request::Connect(d) | Request::Http(d, _) => d,
+        Request::Connect(d) | Request::Http(d, _, _) => d,
     };
     if !s.allow.iter().any(|a| a.port == dest.port && a.host.eq_ignore_ascii_case(&dest.host)) {
         record(s, dest.to_string());
         return respond(&mut client, "403 Forbidden");
+    }
+    if let Request::Http(_, _, body) = &req {
+        // One request per connection: nothing but the declared body may follow the head.
+        if rest.len() as u64 > *body {
+            record(s, "invalid-request".into());
+            return respond(&mut client, "403 Forbidden");
+        }
     }
     let Ok(upstream) = connect(dest) else { return respond(&mut client, "502 Bad Gateway") };
     match req {
@@ -164,9 +185,9 @@ fn handle(mut client: UnixStream, s: &Shared) {
                 splice(client, upstream, &rest);
             }
         }
-        Request::Http(_, mut head) => {
+        Request::Http(_, mut head, body) => {
             head.extend_from_slice(&rest);
-            splice(client, upstream, &head);
+            splice_limited(client, upstream, &head, Some(body - rest.len() as u64));
         }
     }
 }
@@ -183,7 +204,7 @@ fn connect(d: &Destination) -> io::Result<TcpStream> {
 }
 
 /// Read up to the end of the request head. Returns (head, bytes after it).
-fn read_head(c: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
+fn read_head(c: &mut UnixStream, deadline: Instant) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     loop {
@@ -194,6 +215,11 @@ fn read_head(c: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
         if buf.len() > MAX_HEAD {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "request head too large"));
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request head too slow"));
+        }
+        c.set_read_timeout(Some(left))?;
         let n = c.read(&mut chunk)?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in request head"));
@@ -204,8 +230,8 @@ fn read_head(c: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
 
 enum Request {
     Connect(Destination),
-    /// Destination and the rewritten (origin-form, Connection: close) head.
-    Http(Destination, Vec<u8>),
+    /// Destination, the rewritten (origin-form, Connection: close) head, and the declared body length.
+    Http(Destination, Vec<u8>, u64),
 }
 
 fn with_default_port(authority: &str, port: u16) -> String {
@@ -216,6 +242,11 @@ fn with_default_port(authority: &str, port: u16) -> String {
 /// Parse a request head. Err carries the "host:port" to record when one is identifiable.
 fn parse(head: &[u8]) -> Result<Request, Option<String>> {
     let text = std::str::from_utf8(head).map_err(|_| None)?;
+    // Lines end in CRLF and nowhere else: a bare CR or LF is how a header is smuggled past a
+    // parser that splits differently from the upstream's.
+    if text.replace("\r\n", "").contains(['\r', '\n']) {
+        return Err(None);
+    }
     let mut lines = text.split("\r\n");
     let first = lines.next().unwrap_or("");
     let mut parts = first.split(' ');
@@ -248,15 +279,27 @@ fn parse(head: &[u8]) -> Result<Request, Option<String>> {
         path.insert(0, '/');
     }
     let mut out = format!("{method} {path} {version}\r\nHost: {}\r\n", host_header(&dest));
+    let mut body = None;
     for h in headers {
         let name = h.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        match name.as_str() {
+            // Chunked bodies cannot be bounded without parsing them; refuse rather than guess.
+            "transfer-encoding" => return Err(Some(dest.to_string())),
+            "content-length" => {
+                let n = h.split_once(':').and_then(|(_, v)| v.trim().parse::<u64>().ok()).ok_or(None)?;
+                if body.replace(n).is_some_and(|prev| prev != n) {
+                    return Err(None);
+                }
+            }
+            _ => {}
+        }
         if !matches!(name.as_str(), "host" | "connection" | "proxy-connection" | "proxy-authorization" | "keep-alive") {
             out.push_str(h);
             out.push_str("\r\n");
         }
     }
     out.push_str("Connection: close\r\n\r\n");
-    Ok(Request::Http(dest, out.into_bytes()))
+    Ok(Request::Http(dest, out.into_bytes(), body.unwrap_or(0)))
 }
 
 fn host_header(d: &Destination) -> String {
@@ -274,7 +317,7 @@ mod tests {
     fn dest(r: Result<Request, Option<String>>) -> (String, Option<String>) {
         match r {
             Ok(Request::Connect(d)) => (d.to_string(), None),
-            Ok(Request::Http(d, h)) => (d.to_string(), Some(String::from_utf8(h).unwrap())),
+            Ok(Request::Http(d, h, _)) => (d.to_string(), Some(String::from_utf8(h).unwrap())),
             Err(e) => (format!("err:{e:?}"), None),
         }
     }
@@ -293,5 +336,77 @@ mod tests {
         assert_eq!(dest(parse(b"GET / HTTP/1.1\r\nHost: a.test:81\r\n\r\n")).0, "err:Some(\"a.test:81\")");
         assert_eq!(dest(parse(b"GET https://a.test/ HTTP/1.1\r\n\r\n")).0, "err:None");
         assert_eq!(dest(parse(b"garbage\r\n\r\n")).0, "err:None");
+    }
+
+    #[test]
+    fn refuses_bare_line_endings_and_unbounded_bodies() {
+        // L1: a bare LF or CR inside the head, a chunked body, conflicting lengths.
+        assert_eq!(dest(parse(b"GET http://a.test/ HTTP/1.1\r\nX-A: 1\nX-B: 2\r\n\r\n")).0, "err:None");
+        assert_eq!(dest(parse(b"GET http://a.test/ HTTP/1.1\r\nX-A: 1\rX-B: 2\r\n\r\n")).0, "err:None");
+        assert_eq!(dest(parse(b"POST http://a.test/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).0, "err:Some(\"a.test:80\")");
+        assert_eq!(dest(parse(b"POST http://a.test/ HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n")).0, "err:None");
+        assert_eq!(dest(parse(b"POST http://a.test/ HTTP/1.1\r\nContent-Length: x\r\n\r\n")).0, "err:None");
+        assert!(matches!(parse(b"POST http://a.test/ HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n"), Ok(Request::Http(_, _, 3))));
+    }
+
+    fn socket_path(tag: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(format!("{tag}.sock"));
+        (d, p)
+    }
+
+    #[test]
+    fn head_deadline_covers_the_whole_head_not_each_read() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            // A byte every 50 ms never trips a per-read timeout but must trip the deadline.
+            for _ in 0..40 {
+                if b.try_clone().unwrap().write_all(b"G").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let err = read_head(&mut a, Instant::now() + Duration::from_millis(400)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+        drop(a);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn connections_are_capped() {
+        let (_d, path) = socket_path("cap");
+        let proxy = Proxy::start(&path, vec![], None).unwrap();
+        let mut held: Vec<UnixStream> = (0..MAX_CONNS + 6).map(|_| UnixStream::connect(&path).unwrap()).collect();
+        let mut closed = 0;
+        for c in held.iter_mut() {
+            c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            if matches!(c.read(&mut [0u8; 1]), Ok(0)) {
+                closed += 1;
+            }
+        }
+        assert!(closed >= 6, "only {closed} connections were refused");
+        drop(held);
+        drop(proxy);
+    }
+
+    #[test]
+    fn a_second_pipelined_request_is_refused_and_never_forwarded() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        upstream.set_nonblocking(true).unwrap();
+        let (_d, path) = socket_path("pipe");
+        let proxy = Proxy::start(&path, vec![Destination::parse(&format!("127.0.0.1:{port}")).unwrap()], None).unwrap();
+        let mut c = UnixStream::connect(&path).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let one = format!("GET http://127.0.0.1:{port}/a HTTP/1.1\r\n\r\n");
+        c.write_all(format!("{one}{one}").as_bytes()).unwrap();
+        let mut reply = String::new();
+        let _ = c.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply:?}");
+        assert!(upstream.accept().is_err(), "the pipelined bytes reached the upstream");
+        assert_eq!(proxy.denied(), vec!["invalid-request".to_string()]);
     }
 }
