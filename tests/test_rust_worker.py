@@ -256,15 +256,17 @@ def test_p2_handoff_reproduces_the_failure_through_the_sandbox_and_stays_in_its_
     sample = "sha256:" + hashlib.sha256(b"red,green,").hexdigest()
     codex = e2e.install_fake("codex", base_dir / "bin")
     key = e2e.secret_file(root / "creds" / "openai.key", "sk-openai-test-" + uuid.uuid4().hex)
-    worker.configure(adapters=[mock("claude-code"), {
-        "adapter": "codex", "kind": "codex", "account_alias": "relay-test-codex", "binary": str(codex),
+    # The fake codex CLI runs under the name claude-code: the hub only routes cost-limited tasks to adapters
+    # that enforce a hard cap, which excludes a cloud codex, and this probe is about the sandbox, not the name.
+    worker.configure(adapters=[{
+        "adapter": "claude-code", "kind": "codex", "account_alias": "relay-test-codex", "binary": str(codex),
         "tested_versions": ["0.80.0"], "egress": ["api.openai.com:443"],
         "credential": {"env": "OPENAI_API_KEY", "file": str(key)}}])
     worker.heartbeat()
     probes = {}
     for project in ("parser-demo", "parser-alt"):
-        body = example("reproduce", project=project, objective=f"Probe memory [scenario:memory-probe] [digest:{sample}]")
-        done = run_task(hub, worker, body, f"p2-probe-{project}", "codex")
+        body = example("reproduce", project=project, allowed_adapters=["claude-code"], objective=f"Probe memory [scenario:memory-probe] [digest:{sample}]")
+        done = run_task(hub, worker, body, f"p2-probe-{project}", "claude-code")
         assert done["status"] == "review", done["events"]
         probes[project] = json.loads(result_event(done)["progress"].removeprefix("memory-probe "))
     own, other = probes["parser-demo"], probes["parser-alt"]
