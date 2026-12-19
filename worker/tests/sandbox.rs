@@ -17,12 +17,30 @@ struct Dirs {
     job: PathBuf,
 }
 
+/// The sandbox refuses host uid 0, so a root test run maps the agent to 65534 and
+/// hands it the directories it needs.
+fn own_for_sandbox(paths: &[&std::path::Path]) {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        for p in paths {
+            std::os::unix::fs::chown(p, Some(65534), Some(65534)).unwrap();
+        }
+    }
+}
+
+/// uid/gid to put in a spec: 65534 for a root supervisor, None otherwise.
+fn sandbox_ids() -> (Option<u32>, Option<u32>) {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 { (Some(65534), Some(65534)) } else { (None, None) }
+}
+
 fn dirs() -> Dirs {
     let tmp = tempfile::tempdir().unwrap();
     let (work, job) = (tmp.path().join("work"), tmp.path().join("job"));
     std::fs::create_dir(&work).unwrap();
     std::fs::create_dir(&job).unwrap();
     std::fs::write(job.join("job.json"), "{}").unwrap();
+    own_for_sandbox(&[tmp.path(), &work, &job]);
     Dirs { _tmp: tmp, work, job }
 }
 
@@ -37,8 +55,8 @@ fn spec(d: &Dirs, code: &str, egress: Egress) -> SandboxSpec {
         cwd: None,
         egress,
         limits: Limits::default(),
-        host_uid: None,
-        host_gid: None,
+        host_uid: sandbox_ids().0,
+        host_gid: sandbox_ids().1,
         init_exe: Some(PathBuf::from(INIT)),
     }
 }
@@ -164,7 +182,7 @@ print(json.dumps({{
     assert_eq!(v["tmp_write"], "ok");
     assert_eq!(v["cwd"], "/work");
     assert!(v["passwd"].as_str().unwrap().contains("agent:x:1000:1000"));
-    assert_eq!(v["dev"], serde_json::json!(["fd", "full", "null", "random", "stderr", "stdin", "stdout", "tty", "urandom", "zero"]));
+    assert_eq!(v["dev"], serde_json::json!(["fd", "full", "null", "random", "stderr", "stdin", "stdout", "urandom", "zero"]));
     assert_eq!(std::fs::read_to_string(d.work.join("from-sandbox.txt")).unwrap(), "x");
 }
 
@@ -442,4 +460,100 @@ sys.exit(3)
     assert_eq!(stdout.trim(), "refused: 403");
     assert!(stderr.contains("to-stderr"));
     assert!(stderr.contains(&format!("relay-sandbox: denied 127.0.0.1:{port}")), "{stderr}");
+}
+
+/// C1, M1, L4: no controlling terminal, no /dev/tty, and the terminal-injection,
+/// keyring and nested-namespace calls fail inside the agent.
+#[test]
+fn agent_has_no_terminal_keyring_or_nested_namespaces() {
+    let d = dirs();
+    let code = r#"
+import ctypes, errno, fcntl, json, os, platform
+libc = ctypes.CDLL(None, use_errno=True)
+def err(fn):
+    ctypes.set_errno(0)
+    r = fn()
+    return [r, errno.errorcode.get(ctypes.get_errno(), ctypes.get_errno())]
+nr = {"x86_64": 250, "aarch64": 219}[platform.machine()]  # keyctl
+stat = open("/proc/self/stat").read().rsplit(")", 1)[1].split()
+print(json.dumps({
+  "tty_nr": int(stat[4]),
+  "session_leader": os.getsid(0) == os.getpid(),
+  "dev_tty": os.path.exists("/dev/tty"),
+  "tiocsti": err(lambda: libc.ioctl(0, 0x5412, ctypes.c_char_p(b"x"))),
+  "tioclinux": err(lambda: libc.ioctl(0, 0x541C, ctypes.c_char_p(b"x"))),
+  "keyctl": err(lambda: libc.syscall(nr, 0, -3, 0, 0, 0)),
+  "unshare_user": err(lambda: libc.unshare(0x10000000)),
+  "unshare_net": err(lambda: libc.unshare(0x40000000)),
+  "plain_ioctl": err(lambda: libc.ioctl(0, 0x5401, ctypes.c_char_p(b"\0" * 64))),  # TCGETS: ENOTTY, not blocked
+}))
+"#;
+    let v = json(&run(&spec(&d, code, Egress::None)));
+    assert_eq!(v["tty_nr"], 0, "{v}");
+    assert_eq!(v["session_leader"], true, "{v}");
+    assert_eq!(v["dev_tty"], false, "{v}");
+    for k in ["tiocsti", "tioclinux", "keyctl", "unshare_user", "unshare_net"] {
+        assert_eq!(v[k], serde_json::json!([-1, "EPERM"]), "{k}: {v}");
+    }
+    assert_eq!(v["plain_ioctl"][1], "ENOTTY", "{v}");
+}
+
+/// H2, M6: /proc/sys and friends are read-only, /dev is frozen, tmpfs mounts are sized.
+#[test]
+fn proc_sys_is_read_only_and_tmpfs_is_bounded() {
+    let d = dirs();
+    let code = r#"
+import json, os
+mounts = {}
+for line in open("/proc/self/mountinfo"):
+    f = line.split()
+    mounts[f[4]] = f[5].split(",")
+def st(p):
+    s = os.statvfs(p); return s.f_blocks * s.f_frsize
+def writable(p):
+    try:
+        open(p + "/x", "w").close(); os.remove(p + "/x"); return True
+    except OSError:
+        return False
+print(json.dumps({
+  "proc_sys_ro": "ro" in mounts.get("/proc/sys", []),
+  "sysrq_ro": not os.path.exists("/proc/sysrq-trigger") or "ro" in mounts.get("/proc/sysrq-trigger", []),
+  "dev_ro": "ro" in mounts.get("/dev", []),
+  "dev_writable": writable("/dev"),
+  "tmp_bytes": st("/tmp"),
+  "home_bytes": st("/home/agent"),
+}))
+"#;
+    let v = json(&run(&spec(&d, code, Egress::None)));
+    assert_eq!(v["proc_sys_ro"], true, "{v}");
+    assert_eq!(v["sysrq_ro"], true, "{v}");
+    assert_eq!(v["dev_ro"], true, "{v}");
+    assert_eq!(v["dev_writable"], false, "{v}");
+    for k in ["tmp_bytes", "home_bytes"] {
+        let n = v[k].as_u64().unwrap();
+        assert!(n > 0 && n <= 512 << 20, "{k} = {n}");
+    }
+}
+
+/// H2: a sandbox is never mapped to host uid or gid 0.
+#[test]
+fn spawn_refuses_host_uid_zero() {
+    let d = dirs();
+    for (u, g) in [(Some(0), Some(0)), (Some(65534), Some(0)), (Some(0), Some(65534))] {
+        let mut s = spec(&d, "pass", Egress::None);
+        s.host_uid = u;
+        s.host_gid = g;
+        match sandbox::spawn(&s) {
+            Err(sandbox::SandboxError::Setup(m)) => assert!(m.contains("host uid") || m.contains("host_uid"), "{m}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+        }
+    }
+    // A root supervisor that names no ids is refused too (unprivileged supervisors keep their own uid).
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        let mut s = spec(&d, "pass", Egress::None);
+        s.host_uid = None;
+        s.host_gid = None;
+        assert!(matches!(sandbox::spawn(&s), Err(sandbox::SandboxError::Setup(_))));
+    }
 }

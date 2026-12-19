@@ -163,6 +163,11 @@ unsafe fn child(c: &ChildFds, exe: &CString, argv: &[*const libc::c_char; 3]) ->
         }
         libc::_exit(121); // parent gave up before writing the maps
     }
+    // Leave the supervisor's session: the sandbox must never share its controlling terminal.
+    if libc::setsid() < 0 {
+        write_report(c.report, b"setsid failed", sys::errno());
+        libc::_exit(124);
+    }
     // Drop host supplementary groups (works only when the supervisor is root),
     // then become uid/gid 0 of the new user namespace.
     libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>());

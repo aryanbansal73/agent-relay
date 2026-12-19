@@ -303,10 +303,17 @@ pub fn probe() -> Result<(), SandboxError> {
 pub fn probe_with(init_exe: &Path) -> Result<(), SandboxError> {
     let program = ["/bin/true", "/usr/bin/true"].into_iter().find(|p| Path::new(p).exists())
         .ok_or_else(|| SandboxError::Setup("probe needs /bin/true or /usr/bin/true on the host".into()))?;
-    let dir = spawn::RuntimeDir::create(None)?;
+    // SAFETY: geteuid has no preconditions.
+    let ids = (unsafe { libc::geteuid() } == 0).then_some((65534u32, 65534u32));
+    let dir = spawn::RuntimeDir::create(ids)?;
     let (work, job) = (dir.path.join("work"), dir.path.join("job"));
     std::fs::create_dir(&work)?;
     std::fs::create_dir(&job)?;
+    if let Some((u, g)) = ids {
+        for p in [&work, &job] {
+            std::os::unix::fs::chown(p, Some(u), Some(g))?;
+        }
+    }
     let spec = SandboxSpec {
         work_dir: work.clone(),
         job_dir: job.clone(),
@@ -317,8 +324,8 @@ pub fn probe_with(init_exe: &Path) -> Result<(), SandboxError> {
         cwd: None,
         egress: Egress::Allow(Vec::new()),
         limits: Limits { max_procs: Some(64), ..Limits::default() },
-        host_uid: None,
-        host_gid: None,
+        host_uid: ids.map(|i| i.0),
+        host_gid: ids.map(|i| i.1),
         init_exe: Some(init_exe.to_path_buf()),
     };
     let result = (|| {
@@ -351,7 +358,12 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
     if euid != 0 && (uid != euid || gid != egid) {
         return Err(SandboxError::Setup(format!("host_uid/host_gid {uid}/{gid} need a root supervisor (running as {euid}/{egid})")));
     }
-    let owner = (euid == 0 && (uid, gid) != (0, 0)).then_some((uid, gid));
+    if uid == 0 || gid == 0 {
+        // Host uid/gid 0 would let the sandbox's own uid 0 write /proc/sys, cgroups and
+        // anything else root owns. Run as an unprivileged user or name a dedicated host id.
+        return Err(SandboxError::Setup(format!("refusing to map the sandbox to host uid/gid {uid}/{gid}: set host_uid and host_gid to an unprivileged id")));
+    }
+    let owner = (euid == 0).then_some((uid, gid));
     let init_exe = match &spec.init_exe {
         Some(p) => canonical(p, "init_exe")?,
         None => std::env::current_exe()?,

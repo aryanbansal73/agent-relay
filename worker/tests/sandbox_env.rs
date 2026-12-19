@@ -14,6 +14,15 @@ fn only_spec_env_is_visible() {
     let (work, job) = (tmp.path().join("work"), tmp.path().join("job"));
     std::fs::create_dir(&work).unwrap();
     std::fs::create_dir(&job).unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let ids = if unsafe { libc::geteuid() } == 0 {
+        for p in [tmp.path(), work.as_path(), job.as_path()] {
+            std::os::unix::fs::chown(p, Some(65534), Some(65534)).unwrap();
+        }
+        Some(65534)
+    } else {
+        None
+    };
     let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("ONLY_THIS".to_string(), "yes".to_string())];
     let spec = SandboxSpec {
         work_dir: work,
@@ -25,8 +34,8 @@ fn only_spec_env_is_visible() {
         cwd: None,
         egress: Egress::None,
         limits: Limits::default(),
-        host_uid: None,
-        host_gid: None,
+        host_uid: ids,
+        host_gid: ids,
         init_exe: Some(PathBuf::from(env!("CARGO_BIN_EXE_relay-worker"))),
     };
     let mut run = sandbox::spawn(&spec).unwrap();

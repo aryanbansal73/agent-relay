@@ -547,6 +547,13 @@ fn a_sandboxed_agent_reaches_memory_only_through_the_forwarder() {
     std::fs::create_dir(&work).unwrap();
     std::fs::create_dir(&job).unwrap();
     std::fs::write(job.join("job.json"), json!({"hub_url": f.url()}).to_string()).unwrap();
+    // The sandbox refuses host uid 0, so a root test run maps the agent to 65534.
+    let ids = (unsafe { libc::geteuid() } == 0).then_some(65534u32);
+    if ids.is_some() {
+        for p in [dir.path(), work.as_path(), job.as_path()] {
+            std::os::unix::fs::chown(p, Some(65534), Some(65534)).unwrap();
+        }
+    }
     let code = format!(
         r#"
 import json, os, urllib.request, urllib.error
@@ -581,8 +588,8 @@ print(json.dumps({{"search": post(hub, "/v1/memory/search"), "claim": post(hub, 
         cwd: None,
         egress: Egress::Allow(vec![f.destination()]),
         limits: Limits::default(),
-        host_uid: None,
-        host_gid: None,
+        host_uid: ids,
+        host_gid: ids,
         init_exe: Some(init_exe()),
     };
     let mut running = crate::sandbox::spawn(&spec).expect("spawn sandbox");

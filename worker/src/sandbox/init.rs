@@ -87,7 +87,7 @@ fn setup(cfg: &InitConfig) -> R<Option<TcpListener>> {
     let root = &cfg.root;
     mount(None, Path::new("/"), None, libc::MS_REC | libc::MS_PRIVATE, None)
         .map_err(|e| format!("unsupported: cannot make mounts private in the new mount namespace: {e}"))?;
-    mount(Some(Path::new("tmpfs")), root, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755"))
+    mount(Some(Path::new("tmpfs")), root, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755,size=8m,nr_inodes=1024"))
         .map_err(|e| format!("unsupported: cannot mount tmpfs in the new mount namespace: {e}"))?;
     for d in ["proc", "dev", "tmp", "work", "job", "home/agent", "etc", ".relay"] {
         mkdirs(&root.join(d))?;
@@ -103,8 +103,8 @@ fn setup(cfg: &InitConfig) -> R<Option<TcpListener>> {
     }
     // /dev: tmpfs with a few host device nodes bound in.
     let dev = root.join("dev");
-    ctx(mount(Some(Path::new("tmpfs")), &dev, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NOEXEC, Some("mode=0755")), || "mount /dev tmpfs".into())?;
-    for node in ["null", "zero", "full", "random", "urandom", "tty"] {
+    ctx(mount(Some(Path::new("tmpfs")), &dev, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NOEXEC, Some("mode=0755,size=64k,nr_inodes=64")), || "mount /dev tmpfs".into())?;
+    for node in ["null", "zero", "full", "random", "urandom"] {
         let target = dev.join(node);
         ctx(File::create(&target), || format!("create /dev/{node}"))?;
         let src = Path::new("/dev").join(node);
@@ -118,12 +118,15 @@ fn setup(cfg: &InitConfig) -> R<Option<TcpListener>> {
     for (name, to) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
         ctx(std::os::unix::fs::symlink(to, dev.join(name)), || format!("symlink /dev/{name}"))?;
     }
+    // The /dev tmpfs itself is frozen: nothing can add device nodes or links to it.
+    ctx(mount(None, &dev, None, libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NOEXEC, None), || "remount /dev read-only".into())?;
     mount(Some(Path::new("proc")), &root.join("proc"), Some("proc"), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None)
         .map_err(|e| format!("unsupported: cannot mount /proc for the new PID namespace: {e}"))?;
-    ctx(mount(Some(Path::new("tmpfs")), &root.join("tmp"), Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777")), || "mount /tmp".into())?;
+    mask_proc(&root.join("proc"))?;
+    ctx(mount(Some(Path::new("tmpfs")), &root.join("tmp"), Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777,size=512m,nr_inodes=65536")), || "mount /tmp".into())?;
     match &spec.home_dir {
         Some(h) => bind(h, &root.join("home/agent"), false)?,
-        None => ctx(mount(Some(Path::new("tmpfs")), &root.join("home/agent"), Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755")), || "mount /home/agent".into())?,
+        None => ctx(mount(Some(Path::new("tmpfs")), &root.join("home/agent"), Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755,size=512m,nr_inodes=65536")), || "mount /home/agent".into())?,
     }
     bind(&spec.work_dir, &root.join("work"), false)?;
     bind(&spec.job_dir, &root.join("job"), true)?;
@@ -164,6 +167,35 @@ fn setup(cfg: &InitConfig) -> R<Option<TcpListener>> {
         Egress::None => Ok(None),
         Egress::Allow(_) => ctx(TcpListener::bind(("127.0.0.1", PROXY_PORT)), || "listen on 127.0.0.1:3128".into()).map(Some),
     }
+}
+
+/// Make the kernel-tuning corners of /proc unwritable: `/proc/sys`, `/proc/sysrq-trigger`,
+/// `/proc/irq` and `/proc/bus` become read-only bind mounts, and the kernel memory and
+/// event files are covered with /dev/null. Paths the kernel does not provide are skipped.
+fn mask_proc(proc: &Path) -> R<()> {
+    for name in ["sys", "sysrq-trigger", "irq", "bus"] {
+        let p = proc.join(name);
+        if !p.exists() {
+            continue;
+        }
+        ctx(mount(Some(&p), &p, None, libc::MS_BIND | libc::MS_REC, None), || format!("bind /proc/{name}"))?;
+        for m in mounts_under(&p)? {
+            let f = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+            ctx(mount(None, &m, None, f, None), || format!("remount /proc/{name} read-only"))?;
+        }
+    }
+    for name in ["kcore", "keys", "timer_list", "sched_debug", "scsi"] {
+        let p = proc.join(name);
+        if !p.exists() {
+            continue;
+        }
+        if p.is_dir() {
+            ctx(mount(Some(Path::new("tmpfs")), &p, Some("tmpfs"), libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, Some("size=4k")), || format!("mask /proc/{name}"))?;
+        } else {
+            ctx(mount(Some(Path::new("/dev/null")), &p, None, libc::MS_BIND, None), || format!("mask /proc/{name}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn mkdirs(p: &Path) -> R<()> {
@@ -299,6 +331,7 @@ struct Drop1000 {
     gid_map: CString,
     map: Vec<u8>,
     rlimits: Vec<(u32, u64)>,
+    seccomp: Option<Vec<libc::sock_filter>>,
 }
 
 /// Runs in the forked child just before exec. Async-signal-safe only.
@@ -309,6 +342,13 @@ fn become_agent(d: &Drop1000) -> io::Result<()> {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+        // A session of its own: no controlling terminal, so TIOCSTI and friends have no
+        // terminal to inject into even if a descriptor to one leaked in.
+        if libc::setsid() < 0 {
+            return fail();
+        }
+        // A fresh, empty session keyring instead of the supervisor's.
+        libc::syscall(libc::SYS_keyctl, 1usize, 0usize); // KEYCTL_JOIN_SESSION_KEYRING; best effort, keyctl is denied below
         for sig in 1..32 {
             if sig != libc::SIGKILL && sig != libc::SIGSTOP {
                 libc::signal(sig, libc::SIG_DFL); // drop dispositions inherited from the supervisor
@@ -337,7 +377,11 @@ fn become_agent(d: &Drop1000) -> io::Result<()> {
             }
         }
     }
-    Ok(())
+    match &d.seccomp {
+        Some(f) if sys::install_seccomp(f) => Ok(()),
+        Some(_) => fail(),
+        None => Err(io::Error::from_raw_os_error(libc::ENOSYS)), // fail closed on architectures without a filter
+    }
 }
 
 extern "C" fn noop(_: libc::c_int) {}
@@ -372,10 +416,11 @@ fn supervise(cfg: &InitConfig, listener: Option<TcpListener>) -> u8 {
         gid_map: CString::new("/proc/self/gid_map").unwrap(),
         map: format!("{AGENT_ID} 0 1").into_bytes(),
         rlimits: cfg.rlimits.clone(),
+        seccomp: sys::agent_seccomp_filter(),
     };
     let mut cmd = std::process::Command::new(&prog);
     cmd.arg0(argv0).args(&spec.argv[1..]).env_clear().envs(spec.env.iter().map(|(k, v)| (k, v)));
-    cmd.current_dir(spec.cwd.clone().unwrap_or_else(|| PathBuf::from("/work"))).process_group(0);
+    cmd.current_dir(spec.cwd.clone().unwrap_or_else(|| PathBuf::from("/work")));
     // SAFETY: become_agent only makes async-signal-safe syscalls on memory allocated above.
     unsafe { cmd.pre_exec(move || become_agent(&d)) };
     let child = match cmd.spawn() {

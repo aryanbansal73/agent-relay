@@ -147,3 +147,86 @@ pub(crate) fn fmt_u32(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
     }
     &buf[i..]
 }
+
+// ------------------------------------------------------------------ seccomp --
+
+const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+const BPF_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+const BPF_JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+const BPF_RET_K: u16 = 0x06;
+const RET_ALLOW: u32 = 0x7fff_0000;
+const RET_KILL_PROCESS: u32 = 0x8000_0000;
+const RET_ERRNO: u32 = 0x0005_0000;
+const OFF_NR: u32 = 0;
+const OFF_ARCH: u32 = 4;
+const fn off_arg(i: u32) -> u32 {
+    16 + 8 * i // low 32 bits of argument i (little-endian)
+}
+
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: Option<u32> = Some(0xC000_003E);
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH: Option<u32> = Some(0xC000_00B7);
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const AUDIT_ARCH: Option<u32> = None;
+
+pub(crate) const TIOCSTI: u32 = 0x5412;
+pub(crate) const TIOCLINUX: u32 = 0x541C;
+pub(crate) const TIOCSETD: u32 = 0x5423;
+/// Every CLONE_NEW* flag that fits clone's 32-bit flags word.
+const CLONE_NEW_ANY: u32 = 0x0000_0080 | 0x0002_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x1000_0000 | 0x2000_0000 | 0x4000_0000;
+
+fn stmt(code: u16, k: u32) -> libc::sock_filter {
+    libc::sock_filter { code, jt: 0, jf: 0, k }
+}
+
+fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+}
+
+/// The agent's seccomp filter, built before fork (None on architectures without one).
+///
+/// It makes the terminal-injection, keyring and nested-namespace escape routes fail with
+/// EPERM (`clone3` with ENOSYS so libc falls back to `clone`, whose flags it can inspect):
+/// `ioctl(TIOCSTI | TIOCLINUX | TIOCSETD)`, `keyctl`, `add_key`, `request_key`, `setns`,
+/// `unshare`, and `clone` with any CLONE_NEW* flag. Foreign-ABI calls kill the process.
+pub(crate) fn agent_seccomp_filter() -> Option<Vec<libc::sock_filter>> {
+    let arch = AUDIT_ARCH?;
+    let eperm = RET_ERRNO | libc::EPERM as u32;
+    let mut f = vec![stmt(BPF_LD_W_ABS, OFF_ARCH), jump(BPF_JEQ_K, arch, 1, 0), stmt(BPF_RET_K, RET_KILL_PROCESS)];
+    #[cfg(target_arch = "x86_64")]
+    f.extend([stmt(BPF_LD_W_ABS, OFF_NR), jump(BPF_JSET_K, 0x4000_0000, 0, 1), stmt(BPF_RET_K, RET_KILL_PROCESS)]); // x32 ABI
+    let simple = |f: &mut Vec<libc::sock_filter>, nr: libc::c_long, ret: u32| {
+        f.extend([stmt(BPF_LD_W_ABS, OFF_NR), jump(BPF_JEQ_K, nr as u32, 0, 1), stmt(BPF_RET_K, ret)]);
+    };
+    for nr in [libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key, libc::SYS_setns, libc::SYS_unshare] {
+        simple(&mut f, nr, eperm);
+    }
+    simple(&mut f, libc::SYS_clone3, RET_ERRNO | libc::ENOSYS as u32);
+    f.extend([
+        stmt(BPF_LD_W_ABS, OFF_NR),
+        jump(BPF_JEQ_K, libc::SYS_clone as u32, 0, 3),
+        stmt(BPF_LD_W_ABS, off_arg(0)),
+        jump(BPF_JSET_K, CLONE_NEW_ANY, 0, 1),
+        stmt(BPF_RET_K, eperm),
+    ]);
+    f.extend([
+        stmt(BPF_LD_W_ABS, OFF_NR),
+        jump(BPF_JEQ_K, libc::SYS_ioctl as u32, 0, 5),
+        stmt(BPF_LD_W_ABS, off_arg(1)),
+        jump(BPF_JEQ_K, TIOCSTI, 2, 0),
+        jump(BPF_JEQ_K, TIOCLINUX, 1, 0),
+        jump(BPF_JEQ_K, TIOCSETD, 0, 1),
+        stmt(BPF_RET_K, eperm),
+    ]);
+    f.push(stmt(BPF_RET_K, RET_ALLOW));
+    Some(f)
+}
+
+/// Install `filter` for this thread and its future children (needs no_new_privs).
+/// Async-signal-safe: one prctl.
+pub(crate) fn install_seccomp(filter: &[libc::sock_filter]) -> bool {
+    let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr() as *mut libc::sock_filter };
+    // SAFETY: prog points at a valid filter that outlives the call; PR_SET_SECCOMP copies it.
+    unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER as libc::c_ulong, &prog as *const libc::sock_fprog as libc::c_ulong, 0, 0) == 0 }
+}
