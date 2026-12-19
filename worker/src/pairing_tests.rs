@@ -525,11 +525,10 @@ fn a_locally_lost_lease_sends_nothing_even_when_the_hub_answers() {
 /// The relay-worker binary cargo builds next to the test binary (it is the
 /// sandbox's init).
 fn init_exe() -> std::path::PathBuf {
-    // Cargo's build-dir layout varies between versions (target/debug/deps/... or
-    // target/debug/build/<pkg>/<hash>/deps/...), so look up the tree for the binary.
     let exe = std::env::current_exe().unwrap();
-    exe.ancestors().skip(1).map(|a| a.join("relay-worker")).find(|p| p.is_file() && *p != exe)
-        .unwrap_or_else(|| panic!("build the relay-worker binary first (searched above {})", exe.display()))
+    // Cargo's build directory layout differs between versions: look upwards.
+    let bin = exe.ancestors().map(|d| d.join("relay-worker")).find(|b| b.is_file());
+    bin.expect("build the relay-worker binary first")
 }
 
 #[test]

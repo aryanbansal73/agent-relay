@@ -229,7 +229,11 @@ fn read_head(c: &mut UnixStream, deadline: Instant) -> io::Result<(Vec<u8>, Vec<
             return Err(io::Error::new(io::ErrorKind::TimedOut, "request head too slow"));
         }
         c.set_read_timeout(Some(left))?;
-        let n = c.read(&mut chunk)?;
+        // A socket read timeout surfaces as WouldBlock on Linux.
+        let n = c.read(&mut chunk).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::TimedOut, "request head too slow"),
+            _ => e,
+        })?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in request head"));
         }
