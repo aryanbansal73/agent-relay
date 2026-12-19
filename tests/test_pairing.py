@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from pairing_kit import Hub, csr_pem, key_pem, new_key
+from relay.api import worker_token_for
 from relay.ca import CA, spki_fingerprint
 from relay.gateway import reloader, server_context
 
@@ -185,7 +186,13 @@ def test_shared_worker_token_cannot_speak_for_an_enrolled_device(hub):
             "sandbox": "os_native", "slots": {"total": 1, "busy": 0}, "tools": [], "projects": [], "adapters": []}
     assert hub.local_worker.post("/v1/workers/heartbeat", json=body).status_code == 403
     assert hub.local_worker.post("/v1/leases/claim", json={"worker_id": "desktop-a"}).status_code == 403
-    assert hub.local_worker.post("/v1/workers/heartbeat", json=dict(body, worker_id="desktop-z")).status_code == 200
+    # The master secret only speaks for the built-in mock worker; a per-worker credential speaks
+    # for its own worker alone, so it cannot impersonate an enrolled device either.
+    assert hub.local_worker.post("/v1/workers/heartbeat", json=dict(body, worker_id="desktop-z")).status_code == 403
+    zed = {"Authorization": "Bearer " + worker_token_for("worker", "desktop-z")}
+    assert hub.local_worker.post("/v1/workers/heartbeat", json=dict(body, worker_id="desktop-z"), headers=zed).status_code == 200
+    assert hub.local_worker.post("/v1/workers/heartbeat", json=body, headers=zed).status_code == 403
+    assert hub.local_worker.post("/v1/leases/claim", json={"worker_id": "desktop-a"}, headers=zed).status_code == 403
 
 
 def test_server_certificate_identity_and_reissue(tmp_path):

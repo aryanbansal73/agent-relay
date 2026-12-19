@@ -12,7 +12,7 @@ from uuid import uuid4
 from . import reconcile, routing
 
 LEASE_SECONDS = 60
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 RATE_LIMIT_BACKOFF = 300
 AUTH_FAILED_BACKOFF = 3600
 MAX_LIMIT_SECONDS = 24 * 3600  # an agent-supplied reset time never disables an adapter for longer
@@ -84,6 +84,13 @@ def _migrate_v2(db):
             PRIMARY KEY (attempt_id, digest)
         )
     """)
+    db.execute("PRAGMA user_version = 2")
+
+
+def _migrate_v3(db):
+    # A lease belongs to the worker that claimed it, so a worker credential can be bound to it.
+    db.execute("ALTER TABLE leases ADD COLUMN worker_id TEXT")
+    db.execute("UPDATE leases SET worker_id = (SELECT worker_id FROM tasks WHERE tasks.task_id = leases.task_id)")
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
@@ -112,6 +119,9 @@ class Store:
                 version = 1
             if version == 1:
                 _migrate_v2(db)
+                version = 2
+            if version == 2:
+                _migrate_v3(db)
 
     def close(self):
         with self._lock:
@@ -226,9 +236,12 @@ class Store:
             for entry in heartbeat["adapters"]:
                 resets = entry.get("quota", {}).get("resets_at")
                 if entry["state"] == "ready":
-                    # The worker has seen the adapter work again: lift a limit from an auth failure.
-                    db.execute("DELETE FROM adapter_limits WHERE worker_id = ? AND adapter = ? AND reason LIKE 'auth_failed%'",
-                               (worker_id, entry["adapter"]))
+                    # A heartbeat sent after an auth failure that reports the adapter ready again
+                    # (the worker's credentials were fixed): lift the limit. The limit began
+                    # AUTH_FAILED_BACKOFF before it ends, so compare against that.
+                    db.execute("""DELETE FROM adapter_limits WHERE worker_id = ? AND adapter = ?
+                                  AND reason LIKE 'auth_failed%' AND until - ? < ?""",
+                               (worker_id, entry["adapter"], AUTH_FAILED_BACKOFF, routing.epoch(heartbeat["sent_at"])))
                 if entry["state"] == "rate_limited" and resets:
                     self._limit(db, worker_id, entry["adapter"], routing.epoch(resets),
                                 f"heartbeat reported rate_limited ({entry['quota']['source']})")
@@ -321,7 +334,7 @@ class Store:
                     attempts = attempts + 1
                 WHERE task_id = ?
             """, (lease_id, attempt_id, expires, deadline, row["task_id"]))
-            db.execute("INSERT INTO leases VALUES (?, ?, ?)", (lease_id, row["task_id"], attempt_id))
+            db.execute("INSERT INTO leases VALUES (?, ?, ?, ?)", (lease_id, row["task_id"], attempt_id, worker_id))
             return {
                 "lease_id": lease_id,
                 "attempt_id": attempt_id,
@@ -345,6 +358,14 @@ class Store:
         ).fetchone():
             return old["task_id"]
         raise ValueError("Lease no longer active: the task was dispatched again")
+
+    def lease_worker(self, lease_id):
+        """The worker that claimed a lease (KeyError for an unknown lease)."""
+        with self._transaction() as db:
+            row = db.execute("SELECT worker_id FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            if row is None:
+                raise KeyError(lease_id)
+            return row["worker_id"]
 
     def event(self, lease_id, event):
         with self._transaction() as db:

@@ -12,7 +12,7 @@ import sys
 import httpx
 import uvicorn
 
-from .api import create_app
+from .api import SLUG, create_app, worker_token_for
 from .worker import run_once
 
 DEFAULT_WORKER_LISTEN = "127.0.0.1:8766"
@@ -92,6 +92,7 @@ def main():
     reconcile.add_argument("task_id")
     reconcile.add_argument("digest", nargs="?")
     reconcile.add_argument("resolution", nargs="?", choices=("retry", "fail"))
+    commands.add_parser("worker-token").add_argument("worker_id")
     commands.add_parser("limits")
     clear = commands.add_parser("clear-limits")
     clear.add_argument("--worker-id")
@@ -124,6 +125,12 @@ def main():
         serve(args, app)
         return
 
+    if args.command == "worker-token":
+        # Local only: derived from the hub's worker secret, bound to one worker id.
+        if not re.fullmatch(SLUG, args.worker_id):
+            parser.error("worker_id must be a slug")
+        print(worker_token_for((state / "worker").read_text(), args.worker_id))
+        return
     role = "worker" if args.command == "work" else "owner"
     token = (state / role).read_text()
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}", trust_env=False,

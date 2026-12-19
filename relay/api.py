@@ -1,5 +1,6 @@
 """Loopback HTTP boundary for the synthetic, single-owner prototype."""
 from contextlib import asynccontextmanager
+import hmac
 import json
 import re
 import secrets
@@ -61,6 +62,16 @@ class Upload(BaseModel):
     content: str
 
 
+def worker_token_for(master: str, worker_id: str) -> str:
+    """The credential of one local worker, derived from the hub's worker secret.
+
+    It names the worker, so the hub can refuse it any other worker's heartbeats, claims, leases
+    and artifacts. The master secret itself only ever authenticates the built-in mock worker.
+    """
+    mac = hmac.new(master.encode(), f"relay-worker-token:{worker_id}".encode(), "sha256").hexdigest()
+    return f"rw1:{worker_id}:{mac}"
+
+
 def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None):
     """The owner listener app. app.state.hub holds what relay.device_api.create_worker_app needs."""
     if not owner_token or not worker_token or owner_token == worker_token:
@@ -96,8 +107,32 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
                 raise HTTPException(403, "CLI authorization required")
         return [Depends(authenticate)]
 
+    def worker_identity(request: Request) -> str:
+        """The worker id the bearer credential speaks for."""
+        supplied = request.headers.get("authorization", "")
+        if "origin" in request.headers or not supplied.startswith("Bearer "):
+            raise HTTPException(403, "CLI authorization required")
+        bearer = supplied[len("Bearer "):]
+        if secrets.compare_digest(bearer.encode(), worker_token.encode()):
+            return MOCK_WORKER["worker_id"]
+        parts = bearer.split(":")
+        if len(parts) == 3 and parts[0] == "rw1" and re.fullmatch(SLUG, parts[1]) and secrets.compare_digest(
+                bearer.encode(), worker_token_for(worker_token, parts[1]).encode()):
+            return parts[1]
+        raise HTTPException(403, "CLI authorization required")
+
+    def same_worker(who: str, claimed: str):
+        if who != claimed:
+            raise HTTPException(403, f"This credential speaks for worker {who}, not {claimed}")
+
+    def lease_belongs_to(who: str, lease_id: str):
+        try:
+            same_worker(who, store.lease_worker(lease_id))
+        except KeyError:
+            pass  # an unknown lease is reported by the store itself
+
     owner = require(owner_token)
-    worker = require(worker_token)
+    worker = []
     hub = HubContext(store, memory, devices, secrets.token_bytes(32), worker_url)
     app.state.hub = hub
     issue_token = install_memory(app, store, memory, owner, key=hub.memory_key)
@@ -144,33 +179,37 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     def artifact(task_id: str, digest: str):
         return store.artifact(task_id, digest)
 
-    @app.post("/v1/workers/heartbeat", dependencies=worker)
-    def heartbeat(body: dict):
+    @app.post("/v1/workers/heartbeat")
+    def heartbeat(body: dict, who: str = Depends(worker_identity)):
         validate(HEARTBEAT, body)
         if not re.fullmatch(SLUG, body["worker_id"]):
             raise HTTPException(422, "worker_id must be a slug")
+        same_worker(who, body["worker_id"])
         if body["worker_id"] == MOCK_WORKER["worker_id"]:
             raise HTTPException(422, "local-mock is reserved for the built-in mock worker")
         refuse_device_ids_locally(hub, body["worker_id"])
         return {"accepted": True, "limits": store.heartbeat(body)}
 
-    @app.post("/v1/leases/claim", dependencies=worker)
-    def claim(body: Claim):
+    @app.post("/v1/leases/claim")
+    def claim(body: Claim, who: str = Depends(worker_identity)):
+        same_worker(who, body.worker_id)
         refuse_device_ids_locally(hub, body.worker_id)
         lease = store.claim(body.worker_id)
         if lease and lease["task"].get("pipeline") == "parser-handoff":
             lease["memory_token"] = issue_token(lease["lease_id"])
         return lease
 
-    @app.post("/v1/leases/{lease_id}/events", dependencies=worker)
-    def event(lease_id: str, body: dict):
+    @app.post("/v1/leases/{lease_id}/events")
+    def event(lease_id: str, body: dict, who: str = Depends(worker_identity)):
         validate(EVENT, body)
+        lease_belongs_to(who, lease_id)
         if body["lease_id"] != lease_id:
             raise HTTPException(409, "Lease ID mismatch")
         return store.event(lease_id, body)
 
-    @app.post("/v1/leases/{lease_id}/artifacts", dependencies=worker)
-    def upload(lease_id: str, body: Upload):
+    @app.post("/v1/leases/{lease_id}/artifacts")
+    def upload(lease_id: str, body: Upload, who: str = Depends(worker_identity)):
+        lease_belongs_to(who, lease_id)
         try:
             size = len(body.content.encode())
         except UnicodeEncodeError:

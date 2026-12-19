@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -150,7 +150,12 @@ def test_ready_heartbeat_lifts_auth_failed_but_not_rate_limit(tmp_path):
         with store._transaction() as db:
             store._limit(db, "local-mock", "mock-a", now + 3600, "auth_failed on attempt a1")
             store._limit(db, "local-mock", "mock-b", now + 3600, "rate_limited on attempt a2")
-        assert len(store.limits()) == 2
-        assert store.heartbeat(heartbeat_body("ready")) == [
-            {"adapter": "mock-b", "until": store.limits()[0]["until"], "reason": "rate_limited on attempt a2"}]
+        ready = heartbeat_body("ready")
+        ready["adapters"].append(dict(ready["adapters"][0], adapter="mock-b"))
+        # Sent at the moment of the failure: not evidence that the credentials were fixed.
+        ready["sent_at"] = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        store.heartbeat(ready)
+        assert sorted(entry["adapter"] for entry in store.limits()) == ["mock-a", "mock-b"]
+        ready["sent_at"] = datetime.fromtimestamp(now + 60, timezone.utc).isoformat()
+        store.heartbeat(ready)
         assert [entry["adapter"] for entry in store.limits()] == ["mock-b"]

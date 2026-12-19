@@ -1,3 +1,4 @@
+import re
 import hashlib
 import json
 import sqlite3
@@ -7,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from relay.api import create_app
+from relay.api import create_app, worker_token_for
 from relay.routing import iso
 from relay.store import Store
 
@@ -24,17 +25,48 @@ class Clock:
         return self.now
 
 
+class WorkerClient:
+    """A test client that sends the credential of whichever worker a request speaks for."""
+
+    def __init__(self, app, default="desktop-a"):
+        self.client = TestClient(app, base_url="http://127.0.0.1")
+        self.app, self.default = app, default
+
+    def post(self, url, json=None, **kwargs):
+        worker_id = (json or {}).get("worker_id") if isinstance(json, dict) else None
+        if worker_id is None and url.startswith("/v1/leases/") and url.split("/")[3] != "claim":
+            try:
+                worker_id = self.app.state.hub.store.lease_worker(url.split("/")[3])
+            except KeyError:
+                pass  # an unknown lease: the hub answers it
+        if not isinstance(worker_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", worker_id) or worker_id == "local-mock":
+            token = "worker" if worker_id == "local-mock" else worker_token_for("worker", self.default)
+        else:
+            token = worker_token_for("worker", worker_id)
+        return self.client.post(url, json=json, headers={**kwargs.pop("headers", {}), "Authorization": f"Bearer {token}"}, **kwargs)
+
+
+    def get(self, url, **kwargs):
+        token = worker_token_for("worker", self.default)
+        return self.client.get(url, headers={"Authorization": f"Bearer {token}"}, **kwargs)
+
+
 class Hub:
     def __init__(self, path):
         self.clock = Clock()
         app = create_app(path, "owner", "worker", clock=self.clock)
-        self.owner, self.worker = (
-            TestClient(app, base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {role}"})
-            for role in ("owner", "worker"))
+        self.owner = TestClient(app, base_url="http://127.0.0.1", headers={"Authorization": "Bearer owner"})
+        self.worker = WorkerClient(app)
         self.seq = 0
 
     def beat(self, worker_id="desktop-a", adapters=("claude-code", "codex"), state=None, **quota):
-        body = {
+        body = self.beat_body(worker_id, adapters, state, **quota)
+        response = self.worker.post("/v1/workers/heartbeat", json=body)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def beat_body(self, worker_id="desktop-a", adapters=("claude-code", "codex"), state=None, **quota):
+        return {
             "schema_version": 1, "worker_id": worker_id, "sent_at": iso(self.clock()), "os": "linux",
             "sandbox": "os_native", "slots": {"total": 2, "busy": 0}, "tools": ["git", "python"],
             "projects": ["b09-demo", "parser-demo"],
@@ -42,9 +74,6 @@ class Hub:
                           "egress": "provider_only", "state": (state or {}).get(a, "ready"),
                           **({"quota": quota[a]} if a in quota else {})} for a in adapters],
         }
-        response = self.worker.post("/v1/workers/heartbeat", json=body)
-        assert response.status_code == 200, response.text
-        return response.json()
 
     def submit(self, task, key):
         return self.owner.post("/v1/tasks", json=task, headers={"Idempotency-Key": key}).json()
@@ -287,7 +316,7 @@ def test_v1_database_upgrades_in_place(tmp_path):
         keys = dict(db.execute("SELECT submission_key, task_id FROM tasks"))
     Store(path).close()
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
     hub = Hub(path)
     claimed = hub.plan(keys["v1-claimed"])
     assert claimed["status"] == "review" and claimed["attempts"] == 1 and claimed["events"]
@@ -300,3 +329,32 @@ def test_v1_database_upgrades_in_place(tmp_path):
     assert hub.approve(waiting).json()["status"] == "queued"
     assert hub.claim("local-mock").json()["task_id"] == keys["v1-waiting"]
     Store(path).close()
+
+
+def test_worker_credentials_are_bound_to_their_worker(hub):
+    """M4: a credential speaks for one worker; it cannot claim, heartbeat or write leases for another."""
+    hub.beat("desktop-a")
+    hub.beat("desktop-b")
+    hub.submit_approved(B09, "a")
+    lease = hub.claim("desktop-a").json()
+    assert lease["lease_id"]
+    b = {"Authorization": "Bearer " + worker_token_for("worker", "desktop-b")}
+    raw = hub.worker.client
+    assert raw.post("/v1/leases/claim", json={"worker_id": "desktop-a"}, headers=b).status_code == 403
+    heartbeat = hub.beat_body("desktop-a")
+    assert raw.post("/v1/workers/heartbeat", json=heartbeat, headers=b).status_code == 403
+    url = f"/v1/leases/{lease['lease_id']}"
+    assert raw.post(url + "/artifacts", json={"kind": "report", "content": "x"}, headers=b).status_code == 403
+    event = {"schema_version": 1, "lease_id": lease["lease_id"], "attempt_id": lease["attempt_id"], "seq": 1,
+             "sent_at": iso(hub.clock()), "type": "renew"}
+    assert raw.post(url + "/events", json=event, headers=b).status_code == 403
+    # The owner's own credential and forged or truncated ones are no worker credential at all.
+    for token in ("owner", "rw1:desktop-a:" + "0" * 64, "rw1:desktop-a", worker_token_for("other-secret", "desktop-a")):
+        assert raw.post("/v1/leases/claim", json={"worker_id": "desktop-a"},
+                        headers={"Authorization": f"Bearer {token}"}).status_code == 403, token
+    # The master secret still serves the built-in mock worker only.
+    master = {"Authorization": "Bearer worker"}
+    assert raw.post("/v1/leases/claim", json={"worker_id": "local-mock"}, headers=master).status_code == 200
+    assert raw.post("/v1/leases/claim", json={"worker_id": "desktop-a"}, headers=master).status_code == 403
+    # The rightful worker proceeds.
+    assert hub.worker.post(url + "/artifacts", json={"kind": "report", "content": "x"}).status_code == 200

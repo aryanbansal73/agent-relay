@@ -21,7 +21,18 @@ from pathlib import Path
 import httpx
 import uvicorn
 
-from relay.api import create_app
+from relay.api import create_app, worker_token_for
+
+
+def _old_git():
+    """The worker refuses to clone with git before 2.45.1; CI hosts may ship an older one."""
+    out = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.split()
+    version = tuple(int(part) for part in (out[2].split(".") + ["0", "0"])[:3] if part.isdigit()) if len(out) > 2 else ()
+    return version < (2, 45, 1)
+
+
+if _old_git():
+    os.environ["RELAY_WORKER_ALLOW_OLD_GIT"] = "1"
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -193,8 +204,12 @@ class Worker:
         self.state_dir = root / f"state-{worker_id}"
         self.config_path = root / f"{worker_id}.json"
         self.env, self.wrap = env, list(wrap)
+        # Each worker holds a credential bound to its own id, never the hub's master worker secret.
+        self.token_path = root / f"{worker_id}.token"
+        self.token_path.write_text(worker_token_for(hub.tokens["worker"], worker_id))
+        self.token_path.chmod(0o600)
         self.config = {
-            "worker_id": worker_id, "hub_url": hub.url, "token_file": str(hub.state / "worker"),
+            "worker_id": worker_id, "hub_url": hub.url, "token_file": str(self.token_path),
             "state_dir": str(self.state_dir), "slots": 1, "tools": list(tools),
             "projects": {name: {"checkout": str(path)} for name, path in projects.items()},
             "adapters": adapters, "keep_jobs": keep_jobs,
