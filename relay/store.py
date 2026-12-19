@@ -189,3 +189,18 @@ class Store:
             if kind in terminal:
                 db.execute("UPDATE tasks SET status = ? WHERE lease_id = ?", (terminal[kind], lease_id))
             return self._read(db, row["task_id"])
+
+    @contextmanager
+    def memory_scope(self, lease_id):
+        """Serialize access with cancellation and terminal events."""
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT * FROM tasks WHERE lease_id = ? AND status = 'running'",
+                (lease_id,),
+            ).fetchone()
+            if row is None or row["expires"] <= time():
+                raise PermissionError
+            yield {
+                "task_id": row["task_id"], "attempt_id": row["attempt_id"],
+                "task": json.loads(row["task"]), "plan": json.loads(row["plan"]),
+            }

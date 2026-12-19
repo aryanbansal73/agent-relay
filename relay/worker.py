@@ -1,4 +1,4 @@
-"""Phase 1 routing policy and deterministic local adapter simulations."""
+"""Local demo routing policy and deterministic local adapter simulations."""
 
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -7,7 +7,7 @@ import httpx
 
 
 WORKER_ID = "local-mock"
-PROJECT = "parser-demo"
+PROJECTS = ("parser-demo", "parser-alt")
 ACCOUNT_SCOPE = "personal"
 SUPPORTED_TOOLS = frozenset({"git", "python"})
 MOCK_ADAPTERS = ("claude-code", "codex")
@@ -19,14 +19,22 @@ def _excluded(reason: str) -> dict:
 
 def plan(task: dict) -> dict:
     """Return the first permitted mock assignment or an actionable exclusion."""
-    if task.get("project") != PROJECT:
-        return _excluded(f"The local worker is enabled only for project {PROJECT}.")
+    if task.get("project") not in PROJECTS:
+        return _excluded(f"The local worker is enabled for {PROJECTS}.")
     if task.get("account_scope", ACCOUNT_SCOPE) != ACCOUNT_SCOPE:
-        return _excluded(f"Project {PROJECT} permits only the {ACCOUNT_SCOPE} account scope.")
+        return _excluded(f"This project permits only the {ACCOUNT_SCOPE} account scope.")
     if task.get("mode") != "assisted":
-        return _excluded("Phase 1 supports only assisted routing.")
+        return _excluded("Prototype supports only assisted routing.")
     if task.get("classification") not in ("standard", "restricted"):
-        return _excluded("Phase 1 has no adapter for local-only tasks or unknown classifications.")
+        return _excluded("Prototype has no adapter for local-only tasks or unknown classifications.")
+
+    if task.get("pipeline") == "parser-handoff":
+        if task["classification"] != "restricted" or task.get("base_commit") != (
+            "d9a1dca16e2e4333d780bdc7211de103f9af347e"
+        ):
+            return _excluded("Handoffs require the restricted demo scope and the bundled B01 revision.")
+        if not {"read_inputs", "run_scoped_tests"} <= set(task["allowed_actions"]):
+            return _excluded("The demo needs read_inputs and run_scoped_tests.")
 
     unavailable_tools = sorted(set(task.get("required_tools", [])) - SUPPORTED_TOOLS)
     if unavailable_tools:
@@ -39,7 +47,7 @@ def plan(task: dict) -> dict:
                 "adapter": adapter,
                 "reason": f"{adapter} is the first eligible adapter in the task's allowlist for {WORKER_ID}.",
             }
-    return _excluded("Allow claude-code or codex to use a Phase 1 mock adapter.")
+    return _excluded("Allow claude-code or codex to use a Prototype mock adapter.")
 
 
 def _mock_result(adapter: str, attempt_id: str) -> dict:
@@ -79,6 +87,42 @@ def run_once(client: httpx.Client) -> dict | None:
         )
     else:
         event.update(_mock_result(proposed_plan["adapter"], attempt_id))
+        if claim["task"].get("pipeline") == "parser-handoff":
+            try:
+                handoff_id, evidence = _handoff(client, claim)
+            except (ValueError, httpx.HTTPError) as exc:
+                event.pop("result")
+                event.update(type="failure", failure={
+                    "category": "adapter_error", "retryable": False, "detail": str(exc)[:500],
+                })
+            else:
+                event["result"] = {"outcome": "report", "handoff_id": handoff_id}
+                event["progress"] = evidence[:500]
 
     response = client.post(f"/v1/leases/{lease_id}/events", json=event)
     return response.raise_for_status().json()
+
+
+def _handoff(client, claim):
+    from .reproduce import diagnose, reproduce
+
+    def call(tool, payload):
+        response = client.post(
+            f"/v1/memory/{tool}", json=payload,
+            headers={"Authorization": "Bearer " + claim["memory_token"]},
+        )
+        return response.raise_for_status().json()
+
+    if "propose_handoff" in claim["task"]["allowed_actions"]:
+        claim["created_at"] = datetime.now(timezone.utc).isoformat()
+        saved = call("handoffs", diagnose(claim))
+        return saved["handoff_id"], "Published a provisional parser failure"
+
+    def read(digest):
+        return call("artifact", {"digest": digest})["content"]
+
+    for item in call("search", {"query": "parser"}):
+        if (item["base_commit"] == claim["task"]["base_commit"]
+                and item["author"]["adapter"] != claim["plan"]["adapter"]):
+            return item["handoff_id"], reproduce(item, read)
+    raise ValueError("No parser handoff from another adapter at this revision")

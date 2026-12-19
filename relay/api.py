@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .store import Store
-from .worker import plan
+from .worker import plan, PROJECTS, MOCK_ADAPTERS
+from .memory import Memory
+from .memory_api import install_memory
 
 
 def schema(name):
@@ -49,6 +51,13 @@ def create_app(path, owner_token: str, worker_token: str):
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
     store = Store(path)
+    memory_path = Path(str(path) + ".memory.sqlite")
+    bootstrap = not memory_path.exists()
+    memory = Memory(memory_path)
+    if bootstrap:
+        for project in PROJECTS:
+            for member in (*MOCK_ADAPTERS, "owner"):
+                memory.grant(member, project)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -56,6 +65,7 @@ def create_app(path, owner_token: str, worker_token: str):
             yield
         finally:
             store.close()
+            memory.close()
 
     app = FastAPI(openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -71,10 +81,11 @@ def create_app(path, owner_token: str, worker_token: str):
 
     owner = require(owner_token)
     worker = require(worker_token)
+    issue_token = install_memory(app, store, memory, owner)
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):
-        return JSONResponse({"detail": "Unknown task or lease"}, status_code=404)
+        return JSONResponse({"detail": "Resource not found"}, status_code=404)
 
     @app.exception_handler(ValueError)
     async def conflict(request, exc):
@@ -95,7 +106,10 @@ def create_app(path, owner_token: str, worker_token: str):
 
     @app.post("/v1/leases/claim", dependencies=worker)
     def claim(body: Claim):
-        return store.claim(body.worker_id)
+        lease = store.claim(body.worker_id)
+        if lease and lease["task"].get("pipeline") == "parser-handoff":
+            lease["memory_token"] = issue_token(lease["lease_id"])
+        return lease
 
     @app.post("/v1/leases/{lease_id}/events", dependencies=worker)
     def event(lease_id: str, body: dict):

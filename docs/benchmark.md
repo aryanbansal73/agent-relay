@@ -1,6 +1,6 @@
 # Routing and handoff benchmark
 
-Phase 5 compares routing decisions against a fixed benchmark. This page defines it so that it exists before the routing code does. The [synthetic fixtures](../benchmarks/README.md) currently cover B01 and B02. The remaining cases are planned.
+Phase 5 compares routing decisions against a fixed benchmark. This page defines it so that it exists before the routing code does. The [synthetic fixtures](../benchmarks/README.md) cover B01 and B02. The [handoff demo](handoff-demo.md) uses B01 for B03. The conflicting project tests in tests/test_memory.py cover B06. The remaining cases are planned.
 
 ## Task set
 

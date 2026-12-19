@@ -20,6 +20,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve")
     commands.add_parser("work")
+    forget = commands.add_parser("forget")
+    forget.add_argument("project")
+    forget.add_argument("handoff_id")
     submit = commands.add_parser("submit")
     submit.add_argument("file", type=Path)
     submit.add_argument("--key", required=True)
@@ -54,6 +57,8 @@ def main():
             if args.command == "submit":
                 response = client.post("/v1/tasks", json=json.loads(args.file.read_text()),
                                        headers={"Idempotency-Key": args.key})
+            elif args.command == "forget":
+                response = client.delete(f"/v1/memory/{args.project}/{args.handoff_id}")
             elif args.command == "show":
                 response = client.get(f"/v1/tasks/{args.task_id}/plan")
             else:

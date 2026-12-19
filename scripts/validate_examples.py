@@ -11,6 +11,8 @@ from jsonschema import Draft202012Validator
 
 ROOT = Path(__file__).resolve().parent.parent
 PAIRS = {
+    "examples/diagnose.json": "schemas/task.schema.json",
+    "examples/reproduce.json": "schemas/task.schema.json",
     "examples/task.json": "schemas/task.schema.json",
     "examples/handoff.json": "schemas/handoff.schema.json",
     "examples/worker-capabilities.json": "schemas/worker-capabilities.schema.json",

@@ -2,7 +2,7 @@
 
 Give one task to a coordinator, review its proposed assignments, and let Claude Code, Codex or a local model pick up where another agent left off. Each machine uses its own accounts and tools.
 
-**Phase 1 · Runnable local prototype.** Try assisted routing and approval with synthetic tasks. The two adapter names simulate Claude Code and Codex. Neither contacts a provider, executes code, reads the listed files or produces a real patch. The architecture below describes the wider plan.
+**Phase 2 · Local shared memory.** Two simulated adapters can pass a failing input across separate approved tasks and reproduce a real bug in a bundled synthetic parser. They never call external providers or execute commands from memory. [Try the two-agent demo](docs/handoff-demo.md) after starting the hub below. The architecture describes the wider plan.
 
 ## Run the local demo
 
