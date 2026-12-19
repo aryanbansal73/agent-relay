@@ -34,6 +34,8 @@ jobs:
       - uses: actions/checkout@v4
       # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor; the sandbox needs them.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # Evidence runs in the supervisor tests use the system python3's pytest inside the sandbox.
+      - run: sudo apt-get update && sudo apt-get install -y python3-pytest
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --manifest-path worker/Cargo.toml
 

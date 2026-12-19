@@ -1,3 +1,5 @@
+import subprocess
+import re
 """Phase 4 worker listener: TLS 1.3, certificate checks on every request, routes and device identity."""
 import hashlib
 import socket
@@ -41,6 +43,16 @@ def raw_tls(hub, context, server_hostname="relay-hub"):
     return context.wrap_socket(sock, server_hostname=server_hostname)
 
 
+def peer_chain_der(hub, tls):
+    """The certificate chain the hub sent, as DER. Python 3.13 has get_unverified_chain; 3.12 asks openssl."""
+    if hasattr(tls, "get_unverified_chain"):
+        return tls.get_unverified_chain()
+    out = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{hub.gateway.port}", "-servername", "relay-hub",
+                          "-tls1_3", "-showcerts"], input=b"", capture_output=True, timeout=20).stdout.decode()
+    pems = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", out, re.S)
+    return [ssl.PEM_cert_to_DER_cert(pem + "\n") for pem in pems]
+
+
 def test_tls_identity_the_worker_pins(hub):
     """What the Rust worker relies on: TLS 1.3, name relay-hub, the CA in the chain, ALPN http/1.1."""
     pinning = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -49,7 +61,7 @@ def test_tls_identity_the_worker_pins(hub):
     with raw_tls(hub, pinning) as tls:
         assert tls.version() == "TLSv1.3"
         assert tls.selected_alpn_protocol() == "http/1.1"
-        chain = tls.get_unverified_chain()
+        chain = peer_chain_der(hub, tls)
     assert len(chain) == 2
     assert "sha256:" + hashlib.sha256(chain[1]).hexdigest() == hub.ca.hub_fingerprint
     verifying = hub.client_context()
