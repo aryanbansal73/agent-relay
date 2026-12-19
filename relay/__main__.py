@@ -80,6 +80,11 @@ def main():
                               metavar="HOST:PORT", help=f"start the mutual TLS worker listener "
                                                         f"(default {DEFAULT_WORKER_LISTEN})")
     serve_parser.add_argument("--worker-url", help="worker listener URL advertised in pairing codes")
+    serve_parser.add_argument("--rp-id", help="WebAuthn relying party ID (the hub's hostname) for passkeys")
+    serve_parser.add_argument("--origin", help="WebAuthn origin, e.g. https://relay.example.com")
+    serve_parser.add_argument("--webhook-url", help="URL that receives pointer-only approval notifications")
+    dashboard = commands.add_parser("dashboard", help="print a one-time dashboard login URL")
+    dashboard.add_argument("--origin", help="origin to print in the URL (default http://127.0.0.1:PORT)")
     commands.add_parser("pair").add_argument("worker_id")
     devices = commands.add_parser("devices")
     device_commands = devices.add_subparsers(dest="device_command")
@@ -121,10 +126,21 @@ def main():
             except FileExistsError:
                 pass
         app = create_app(state / "hub.sqlite", (state / "owner").read_text(),
-                         (state / "worker").read_text())
+                         (state / "worker").read_text(), rp_id=args.rp_id, origin=args.origin,
+                         webhook_url=args.webhook_url)
         serve(args, app)
         return
 
+    if args.command == "dashboard":
+        from .sessions import Db, dashboard_db_path, issue_login_code
+        if not (state / "hub.sqlite").exists():
+            parser.error(f"No hub state in {state}: run serve first")
+        db = Db(dashboard_db_path(state / "hub.sqlite"))
+        code = issue_login_code(db)
+        db.close()
+        print(f"{args.origin or f'http://127.0.0.1:{args.port}'}/dashboard/login?code={code}")
+        print("Single use, valid 5 minutes.", file=sys.stderr)
+        return
     if args.command == "worker-token":
         # Local only: derived from the hub's worker secret, bound to one worker id.
         if not re.fullmatch(SLUG, args.worker_id):
