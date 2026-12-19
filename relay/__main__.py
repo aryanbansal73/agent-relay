@@ -92,6 +92,10 @@ def main():
     reconcile.add_argument("task_id")
     reconcile.add_argument("digest", nargs="?")
     reconcile.add_argument("resolution", nargs="?", choices=("retry", "fail"))
+    commands.add_parser("limits")
+    clear = commands.add_parser("clear-limits")
+    clear.add_argument("--worker-id")
+    clear.add_argument("--adapter")
     commands.add_parser("work")
     forget = commands.add_parser("forget")
     forget.add_argument("project")
@@ -132,6 +136,11 @@ def main():
                                        headers={"Idempotency-Key": args.key})
             elif args.command == "forget":
                 response = client.delete(f"/v1/memory/{args.project}/{args.handoff_id}")
+            elif args.command == "limits":
+                response = client.get("/v1/limits")
+            elif args.command == "clear-limits":
+                response = client.delete("/v1/limits", params={k: v for k, v in
+                                         (("worker_id", args.worker_id), ("adapter", args.adapter)) if v})
             elif args.command == "show":
                 response = client.get(f"/v1/tasks/{args.task_id}/plan")
             elif args.command == "pair":

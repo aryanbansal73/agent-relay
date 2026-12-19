@@ -59,8 +59,13 @@ pub fn normalize_reset(value: &serde_json::Value) -> Option<String> {
     if secs <= 0 {
         return None;
     }
-    unix_to_rfc3339(secs)
+    // A reset time comes from the agent's output, so it cannot be trusted to be sane: never
+    // report a limit that lasts longer than a day.
+    unix_to_rfc3339(secs.min(now_unix() + MAX_RESET_SECS))
 }
+
+/// The furthest into the future a reported rate-limit reset is believed.
+pub const MAX_RESET_SECS: i64 = 24 * 3600;
 
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
@@ -171,6 +176,12 @@ mod tests {
         assert_eq!(normalize_reset(&json!(null)), None);
         assert_eq!(normalize_reset(&json!("soon")), None);
         assert_eq!(normalize_reset(&json!(-5)), None);
+        // Absurd resets (year 4000) are clamped to a day from now.
+        let far = normalize_reset(&json!(64_060_588_800i64)).unwrap();
+        let t = parse_time(&far).unwrap();
+        assert!((t - (now_unix() + MAX_RESET_SECS)).abs() <= 2, "{far}");
+        let iso = parse_time(&normalize_reset(&json!("4000-01-01T00:00:00Z")).unwrap()).unwrap();
+        assert!((iso - (now_unix() + MAX_RESET_SECS)).abs() <= 2);
     }
 
     #[test]

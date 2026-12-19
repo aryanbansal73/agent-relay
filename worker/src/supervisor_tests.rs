@@ -197,7 +197,8 @@ fn mock_result_path_through_run_once() {
     assert_eq!(agent.egress, Egress::None);
     let keys: Vec<&str> = agent.env.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, ["PATH", "HOME", "LANG", "TMPDIR", "RELAY_JOB"]);
-    assert!(agent.ro_binds.iter().any(|(_, inside)| inside == Path::new("/opt/relay")));
+    assert!(agent.ro_binds.iter().any(|(_, inside)| inside == Path::new("/opt/relay/relay")));
+    assert!(!agent.ro_binds.iter().any(|(_, inside)| inside == Path::new("/opt/relay")), "the whole checkout is never mounted");
     assert_eq!(agent.home_dir.as_ref().unwrap().file_name().unwrap(), "home");
     // Evidence: git add, git diff, pytest - all without network.
     assert_eq!(specs.len(), 4);

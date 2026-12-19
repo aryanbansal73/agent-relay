@@ -120,6 +120,14 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
         validate(TASK, task)
         return store.submit(idempotency_key, task)
 
+    @app.get("/v1/limits", dependencies=owner)
+    def limits():
+        return store.limits()
+
+    @app.delete("/v1/limits", dependencies=owner)
+    def clear_limits(worker_id: str | None = None, adapter: str | None = None):
+        return {"cleared": store.clear_limits(worker_id, adapter)}
+
     @app.get("/v1/tasks/{task_id}/plan", dependencies=owner)
     def inspect(task_id: str):
         return store.get(task_id)

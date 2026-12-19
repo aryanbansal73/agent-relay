@@ -15,6 +15,7 @@ LEASE_SECONDS = 60
 SCHEMA_VERSION = 2
 RATE_LIMIT_BACKOFF = 300
 AUTH_FAILED_BACKOFF = 3600
+MAX_LIMIT_SECONDS = 24 * 3600  # an agent-supplied reset time never disables an adapter for longer
 READ_ONLY = frozenset({"read_inputs", "run_scoped_tests", "review_patch"})
 ARTIFACT_KINDS = ("patch", "test_log", "report")
 
@@ -159,11 +160,32 @@ class Store:
         return routing.plan(task, self._fleet(db), self._limits(db), self._now())
 
     def _limit(self, db, worker_id, adapter, until, reason):
+        until = min(until, self._now() + MAX_LIMIT_SECONDS)
         db.execute("""
             INSERT INTO adapter_limits VALUES (?, ?, ?, ?)
             ON CONFLICT (worker_id, adapter) DO UPDATE SET until = max(until, excluded.until),
                 reason = CASE WHEN excluded.until >= until THEN excluded.reason ELSE reason END
         """, (worker_id, adapter, until, reason))
+
+    def limits(self):
+        """Every active adapter limit, for the owner to inspect."""
+        with self._transaction() as db:
+            rows = db.execute("SELECT worker_id, adapter, until, reason FROM adapter_limits WHERE until > ? ORDER BY worker_id, adapter",
+                              (self._now(),))
+            return [{"worker_id": r["worker_id"], "adapter": r["adapter"], "until": routing.iso(r["until"]),
+                     "reason": r["reason"]} for r in rows]
+
+    def clear_limits(self, worker_id=None, adapter=None):
+        """Owner command: lift adapter limits (all, or one worker and/or adapter). Returns how many."""
+        clauses, args = [], []
+        for column, value in (("worker_id", worker_id), ("adapter", adapter)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                args.append(value)
+        with self._transaction() as db:
+            cursor = db.execute("DELETE FROM adapter_limits" + (" WHERE " + " AND ".join(clauses) if clauses else ""), args)
+            self._refresh(db)
+            return cursor.rowcount
 
     def _assign(self, db, task_id, task, plan, version):
         db.execute("""
@@ -203,6 +225,10 @@ class Store:
             """, (worker_id, _json(heartbeat), self._now()))
             for entry in heartbeat["adapters"]:
                 resets = entry.get("quota", {}).get("resets_at")
+                if entry["state"] == "ready":
+                    # The worker has seen the adapter work again: lift a limit from an auth failure.
+                    db.execute("DELETE FROM adapter_limits WHERE worker_id = ? AND adapter = ? AND reason LIKE 'auth_failed%'",
+                               (worker_id, entry["adapter"]))
                 if entry["state"] == "rate_limited" and resets:
                     self._limit(db, worker_id, entry["adapter"], routing.epoch(resets),
                                 f"heartbeat reported rate_limited ({entry['quota']['source']})")
