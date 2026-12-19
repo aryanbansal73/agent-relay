@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Literal
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import budgets, control, modes, policies, routing
@@ -63,6 +63,9 @@ class Stop(BaseModel):
 
 
 def install_operator(app, store, owner):
+    def dash():
+        return app.state.dashboard  # set once the app is assembled, see relay.api.create_app
+
     @app.post("/v1/policies", dependencies=owner)
     def create_policy(body: Policy):
         return policies.create(store, body.model_dump())
@@ -73,11 +76,16 @@ def install_operator(app, store, owner):
 
     @app.post("/v1/policies/{policy_id}/decisions", dependencies=owner)
     def decide_policy(policy_id: str, body: PolicyDecision):
-        return policies.decide(store, policy_id, body.digest, body.decision)
+        result = policies.decide(store, policy_id, body.digest, body.decision)
+        dash().sync()
+        return result
 
     @app.post("/v1/tasks/{task_id}/assign", dependencies=owner)
-    def assign(task_id: str, body: Assignment):
-        return modes.assign(store, task_id, body.digest, body.worker_id, body.adapter)
+    def assign(task_id: str, body: Assignment, request: Request):
+        dash().before_decision(request, task_id, "approve")  # assigning is an approval: restricted needs a passkey
+        result = modes.assign(store, task_id, body.digest, body.worker_id, body.adapter)
+        dash().after_decision(task_id, body.digest, "approve")
+        return result
 
     @app.post("/v1/control/pause", dependencies=owner)
     def pause(body: Pause):
@@ -91,7 +99,10 @@ def install_operator(app, store, owner):
 
     @app.post("/v1/tasks/{task_id}/stop", dependencies=owner)
     def stop(task_id: str, body: Stop):
-        return control.stop_task(store, task_id, body.digest)
+        result = control.stop_task(store, task_id, body.digest)
+        if result["status"] == "cancelled":
+            dash().after_decision(task_id, body.digest, "cancel")
+        return result
 
     @app.get("/v1/costs", dependencies=owner)
     def costs(group_by: str = "task", since: str | None = None):
