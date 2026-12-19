@@ -1,6 +1,6 @@
 # Routing and handoff benchmark
 
-Phase 5 compares routing decisions against a fixed benchmark. This page defines it so that it exists before the routing code does. Every task uses a synthetic repository under `benchmarks/` (to be added in phase 1) with a known correct answer.
+Phase 5 compares routing decisions against a fixed benchmark. This page defines it so that it exists before the routing code does. The [synthetic fixtures](../benchmarks/README.md) currently cover B01 and B02. The remaining cases are planned.
 
 ## Task set
 

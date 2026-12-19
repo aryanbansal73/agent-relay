@@ -2,7 +2,40 @@
 
 Give one task to a coordinator, review its proposed assignments, and let Claude Code, Codex or a local model pick up where another agent left off. Each machine uses its own accounts and tools.
 
-**Design proposal · No runnable software yet.** The first milestone is a single-machine handoff with synthetic data. Remote machines and real credentials come later.
+**Phase 1 · Runnable local prototype.** Try assisted routing and approval with synthetic tasks. The two adapter names simulate Claude Code and Codex. Neither contacts a provider, executes code, reads the listed files or produces a real patch. The architecture below describes the wider plan.
+
+## Run the local demo
+
+From the checkout root, use Python 3.12 in two terminals. Start the hub in the first.
+
+```sh
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m relay serve
+```
+
+In the second terminal, submit the example and inspect the proposed assignment.
+
+```sh
+source .venv/bin/activate
+python -m relay submit examples/task.json --key demo-1
+python -m relay work
+```
+
+On a fresh database the first worker poll prints `null`. Check the task, adapter and reason. Copy the returned task ID and full digest, including the `sha256:` prefix, into the next command.
+
+```sh
+python -m relay approve TASK_ID DIGEST
+python -m relay work
+python -m relay show TASK_ID
+```
+
+Expect `review` with a synthetic `no_change` result. Reusing the same key returns that task. Choose a new key for another run. To simulate Codex first, submit a copy of the example with the adapter order reversed. Use `reject` or `cancel` in place of `approve` to stop a pending task.
+
+Stop the server with Ctrl+C. The loopback hub keeps SQLite state and separate CLI tokens in the ignored `.relay/` directory. Both tokens are readable by the same OS user. This is a single-user demo with no isolation against local processes running as you. Keep real repositories, credentials and sensitive data out of it.
+
+Run `python -m pytest -q` for the prototype tests. See [benchmark instructions](benchmarks/README.md) for the deliberately failing inputs.
 
 ## A task from start to finish
 
