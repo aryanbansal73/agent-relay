@@ -248,7 +248,6 @@ fn local_policy_refusals_never_launch_anything() {
         ("not configured", Box::new(|c| c["plan"]["adapter"] = json!("codex"))),
         ("allowed_adapters", Box::new(|c| c["task"]["allowed_adapters"] = json!(["codex"]))),
         ("Project", Box::new(|c| c["task"]["project"] = json!("secret-project"))),
-        ("local_only", Box::new(|c| c["task"]["classification"] = json!("local_only"))),
         ("outside", Box::new(|c| c["task"]["allowed_actions"] = json!(["read_inputs", "push_branch"]))),
         ("Tools", Box::new(|c| c["task"]["required_tools"] = json!(["git", "docker"]))),
         ("relative path", Box::new(|c| c["task"]["inputs"] = json!(["../../etc/shadow"]))),
@@ -267,6 +266,32 @@ fn local_policy_refusals_never_launch_anything() {
         assert!(validate(&load_schema("lease-event"), &t).is_empty());
     }
     assert!(launcher.specs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn local_only_runs_only_without_egress() {
+    // Mock adapters report egress none, so the hub may route local_only tasks to them.
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), fast());
+    let mut c = claim(s.task(&["read_inputs"], 60));
+    c["task"]["classification"] = json!("local_only");
+    let r = run(&w, c.clone());
+    assert_eq!(r.terminal.unwrap()["type"], "result");
+    assert_eq!(launcher.specs.lock().unwrap()[0].egress, Egress::None);
+    // With a memory token the mock would reach the hub, so it is refused.
+    c["lease_id"] = json!("lease0002");
+    c["memory_token"] = json!("lease0002.0123456789abcdef0123456789abcdef");
+    let t = run(&w, c.clone()).terminal.unwrap();
+    assert_eq!(t["failure"]["category"], "sandbox_violation");
+    assert!(t["failure"]["detail"].as_str().unwrap().contains("local_only"));
+    // A provider adapter is always refused.
+    let w = worker(s.fake_claude("fake-claude.sh"), HostLauncher::default(), fast());
+    c["lease_id"] = json!("lease0003");
+    c.as_object_mut().unwrap().remove("memory_token");
+    let t = run(&w, c).terminal.unwrap();
+    assert_eq!(t["failure"]["category"], "sandbox_violation");
+    assert!(t["failure"]["detail"].as_str().unwrap().contains("local_only"));
 }
 
 #[test]

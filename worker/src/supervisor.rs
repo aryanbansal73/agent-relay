@@ -315,8 +315,12 @@ impl Worker {
         if state != "ready" {
             return Err(format!("Adapter {name} is {state} on this worker."));
         }
-        if task.classification == "local_only" && adapter.kind != AdapterKind::Local {
-            return Err(format!("local_only tasks need a local adapter; {name} is {}.", adapter.kind.as_str()));
+        // local_only runs need egress none: a local adapter (its loopback endpoint only) or a
+        // mock adapter without a memory token (no network at all). The hub routes local_only
+        // to any adapter reporting egress none, and mock adapters report none.
+        let no_egress = adapter.kind == AdapterKind::Local || (adapter.kind == AdapterKind::Mock && claim.memory_token.is_none());
+        if task.classification == "local_only" && !no_egress {
+            return Err(format!("local_only tasks need a local adapter or a mock adapter without egress; {name} is {}.", adapter.kind.as_str()));
         }
         if task.allowed_actions.is_empty() {
             return Err("The task allows no actions.".into());
@@ -600,9 +604,11 @@ impl Worker {
 
         let wall = Duration::from_secs(task.limits.wall_seconds);
         // Stop early enough that the timeout report reaches the hub before the
-        // lease's own deadline (renewals never extend past wall_seconds).
-        let margin = self.timings.grace + Duration::from_secs(1);
-        let deadline = if wall > margin * 2 { started + wall - margin } else { started + wall };
+        // lease's own deadline (claim time + wall_seconds; renewals never extend
+        // past it). Short limits shrink the grace period so the margin fits.
+        let grace = self.timings.grace.min(wall / 4);
+        let margin = grace + Duration::from_secs(1).min(wall / 4);
+        let deadline = started + wall - margin;
 
         let mut job = match self.launcher.launch(&spec) {
             Ok(j) => j,
@@ -627,7 +633,7 @@ impl Worker {
             std::thread::spawn(move || read_tail(err, tail));
         }
 
-        let end = self.supervise(&mut *job, &mut *parser, &mut summary, &rx, deadline, events);
+        let end = self.supervise(&mut *job, &mut *parser, &mut summary, &rx, deadline, grace, events);
         let denied = job.denied_destinations();
         let exit_code = match &end {
             RunEnd::Exited(c) => Some(*c),
@@ -798,6 +804,7 @@ impl Worker {
         summary: &mut Summary,
         rx: &mpsc::Receiver<Option<String>>,
         deadline: Instant,
+        grace: Duration,
         events: &mut LeaseEvents,
     ) -> RunEnd {
         let t = &self.timings;
@@ -807,7 +814,7 @@ impl Worker {
         let mut eof = false;
         loop {
             if Instant::now() >= deadline {
-                self.stop(job);
+                self.stop_within(job, grace);
                 return RunEnd::Deadline;
             }
             if last_renew.elapsed() >= t.renew_interval {
@@ -815,7 +822,7 @@ impl Worker {
                 let body = Value::Object(events.next("renew"));
                 match send_event(&self.hub, &events.lease_id.clone(), &body, 2) {
                     Err(HubError::LeaseGone(_)) => {
-                        self.stop(job);
+                        self.stop_within(job, grace);
                         return RunEnd::LeaseGone;
                     }
                     Err(e) => self.log(&format!("renew failed: {e}")),
@@ -829,7 +836,7 @@ impl Worker {
                 last_progress = Some(Instant::now());
                 match send_event(&self.hub, &events.lease_id.clone(), &Value::Object(body), 1) {
                     Err(HubError::LeaseGone(_)) => {
-                        self.stop(job);
+                        self.stop_within(job, grace);
                         return RunEnd::LeaseGone;
                     }
                     Err(e) => self.log(&format!("progress not delivered: {e}")),
@@ -857,7 +864,7 @@ impl Worker {
                 Ok(None) => {}
                 Err(e) => {
                     self.log(&format!("waiting for the job failed: {e}"));
-                    self.stop(job);
+                    self.stop_within(job, grace);
                     return RunEnd::Exited(-1);
                 }
             }
@@ -866,8 +873,12 @@ impl Worker {
 
     /// Interrupt, wait up to the grace period, then kill whatever is left.
     fn stop(&self, job: &mut dyn Job) {
+        self.stop_within(job, self.timings.grace);
+    }
+
+    fn stop_within(&self, job: &mut dyn Job, grace: Duration) {
         job.interrupt();
-        let _ = job.wait_timeout(self.timings.grace);
+        let _ = job.wait_timeout(grace);
         job.kill();
         let _ = job.wait_timeout(Duration::from_secs(5));
     }
