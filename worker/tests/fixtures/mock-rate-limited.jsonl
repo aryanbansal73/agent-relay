@@ -1,0 +1,1 @@
+{"type": "failure", "category": "rate_limited", "retryable": true, "detail": "Simulated provider rate limit", "resets_at": "2026-12-19T08:00:00Z"}

@@ -1,0 +1,415 @@
+//! Supervisor lifecycle tests with the test-only host launcher and a fake hub.
+
+use super::*;
+use crate::launcher::HostLauncher;
+use crate::sandbox::Destination;
+use crate::testutil::{load_schema, validate, FakeHub};
+use std::process::Command;
+
+const SECRET: &str = "sk-test-SECRET-0123456789abcdef";
+const TOKEN: &str = "worker-token-ABCDEFGHIJ";
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A small project repository with one passing test.
+fn make_repo(dir: &Path) -> (PathBuf, String) {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("README.md"), "demo\n").unwrap();
+    std::fs::write(repo.join("src/app.py"), "def f():\n    return 1\n").unwrap();
+    std::fs::write(repo.join("tests/test_ok.py"), "def test_ok():\n    assert 1 + 1 == 2\n").unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    (repo, head)
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+    hub: FakeHub,
+    commit: String,
+    repo: PathBuf,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = FakeHub::start();
+    let (repo, commit) = make_repo(dir.path());
+    std::fs::write(dir.path().join("token"), format!("{TOKEN}\n")).unwrap();
+    std::fs::write(dir.path().join("claude.key"), format!("{SECRET}\n")).unwrap();
+    Setup { dir, hub, commit, repo }
+}
+
+impl Setup {
+    fn config(&self, adapters: Value, keep_jobs: bool) -> Config {
+        let v = json!({
+            "worker_id": "test-worker",
+            "hub_url": self.hub.url,
+            "token_file": self.dir.path().join("token"),
+            "state_dir": self.dir.path().join("state"),
+            "tools": ["git", "python"],
+            "projects": {"demo": {"checkout": self.repo}},
+            "adapters": adapters,
+            "keep_jobs": keep_jobs,
+        });
+        Config::parse(&v.to_string()).unwrap()
+    }
+
+    fn mock(&self, simulate: Value) -> Config {
+        self.config(json!([{"adapter": "claude-code", "kind": "mock", "account_alias": "personal", "simulate": simulate}]), false)
+    }
+
+    fn fake_claude(&self, script: &str) -> Config {
+        self.config(
+            json!([{"adapter": "claude-code", "kind": "claude-code", "account_alias": "relay-test-claude",
+                    "binary": fixtures().join(script), "tested_versions": ["2.1.12"],
+                    "egress": ["api.anthropic.com:443"],
+                    "credential": {"env": "ANTHROPIC_API_KEY", "file": self.dir.path().join("claude.key")}}]),
+            false,
+        )
+    }
+
+    fn task(&self, actions: &[&str], wall: u64) -> Value {
+        json!({
+            "schema_version": 1, "project": "demo", "objective": "Check the demo project",
+            "base_commit": self.commit, "mode": "assisted", "classification": "restricted",
+            "allowed_adapters": ["claude-code"], "account_scope": "personal", "required_tools": ["git", "python"],
+            "inputs": ["src/app.py", "tests/test_ok.py"], "allowed_actions": actions,
+            "limits": {"max_attempts": 2, "wall_seconds": wall, "max_cost_usd": 3},
+        })
+    }
+}
+
+fn claim(task: Value) -> Value {
+    json!({
+        "lease_id": "lease0001", "attempt_id": "att0001", "task_id": "task0001", "task": task,
+        "plan": {"worker_id": "test-worker", "adapter": "claude-code", "reason": "test"},
+        "expires_at": "2026-12-19T08:00:00+00:00",
+    })
+}
+
+fn fast() -> Timings {
+    Timings {
+        progress_interval: Duration::from_millis(100),
+        renew_interval: Duration::from_secs(20),
+        grace: Duration::from_millis(300),
+        poll: Duration::from_millis(50),
+        heartbeat_interval: Duration::from_secs(10),
+        idle_poll: Duration::from_millis(100),
+    }
+}
+
+fn worker(config: Config, launcher: HostLauncher, timings: Timings) -> Worker {
+    Worker::new(config, TOKEN.into(), Box::new(launcher), timings, Ok(()))
+}
+
+fn run(w: &Worker, c: Value) -> JobReport {
+    w.run_claim(serde_json::from_value(c).unwrap())
+}
+
+/// Every event validates against the schema, seq starts at 1 and increases,
+/// and exactly one terminal event exists (or none when the lease was gone).
+fn check_events(events: &[Value], terminal_expected: bool) {
+    let schema = load_schema("lease-event");
+    for (i, e) in events.iter().enumerate() {
+        let errors = validate(&schema, e);
+        assert!(errors.is_empty(), "event {e} invalid: {errors:?}");
+        assert_eq!(e["seq"], json!(i as u64 + 1), "seq must start at 1 and increase");
+    }
+    let terminals = events.iter().filter(|e| matches!(e["type"].as_str(), Some("result" | "failure" | "stopped"))).count();
+    assert_eq!(terminals, usize::from(terminal_expected), "{events:?}");
+    if terminal_expected {
+        assert!(matches!(events.last().unwrap()["type"].as_str(), Some("result" | "failure")));
+    }
+}
+
+/// Processes (not zombies) still in a process group.
+fn live_in_group(pgid: i32) -> Vec<i32> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(close) = stat.rfind(')') else { continue };
+        let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+        if fields.len() > 2 && fields[2].parse::<i32>().ok() == Some(pgid) && fields[0] != "Z" && fields[0] != "X" {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+#[test]
+fn mock_result_path_through_run_once() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), fast());
+    s.hub.behavior.lock().unwrap().claim = Some(claim(s.task(&["read_inputs", "run_scoped_tests"], 60)));
+    assert_eq!(run_once(&w), 0);
+
+    let requests = s.hub.requests.lock().unwrap().clone();
+    assert_eq!(requests[0].path, "/v1/workers/heartbeat");
+    let hb_errors = validate(&load_schema("worker-capabilities"), &requests[0].body);
+    assert!(hb_errors.is_empty(), "{hb_errors:?}");
+    assert_eq!(requests[1].path, "/v1/leases/claim");
+    assert_eq!(requests[1].body, json!({"worker_id": "test-worker"}));
+    assert!(requests.iter().all(|r| r.auth == format!("Bearer {TOKEN}")));
+
+    let events = s.hub.events();
+    check_events(&events, true);
+    let last = events.last().unwrap();
+    assert_eq!(last["type"], "result");
+    assert_eq!(last["result"]["outcome"], "no_change");
+    assert_eq!(last["result"]["handoff_id"], json!(util::default_handoff_id("claude-code", "att0001")));
+    assert_eq!(last["usage"], json!({"source": "client_estimate", "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}));
+    assert!(events.iter().any(|e| e["type"] == "progress"));
+
+    // Scoped tests ran in their own sandbox and were uploaded.
+    let artifacts = s.hub.artifacts();
+    let log = artifacts.iter().find(|a| a["kind"] == "test_log").expect("test log");
+    assert!(log["content"].as_str().unwrap().contains("1 passed"), "{}", log["content"]);
+    assert!(!artifacts.iter().any(|a| a["kind"] == "patch"));
+
+    let specs = launcher.specs.lock().unwrap().clone();
+    let agent = &specs[0];
+    assert_eq!(agent.argv, ["python3", "-I", "/opt/relay/relay/mock_agent.py"]);
+    assert_eq!(agent.egress, Egress::None);
+    let keys: Vec<&str> = agent.env.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, ["PATH", "HOME", "LANG", "TMPDIR", "RELAY_JOB"]);
+    assert!(agent.ro_binds.iter().any(|(_, inside)| inside == Path::new("/opt/relay")));
+    assert_eq!(agent.home_dir.as_ref().unwrap().file_name().unwrap(), "home");
+    // Evidence: git add, git diff, pytest - all without network.
+    assert_eq!(specs.len(), 4);
+    assert!(specs[1..].iter().all(|s| s.egress == Egress::None && !s.env.iter().any(|(k, _)| k == "RELAY_LEASE_TOKEN")));
+    assert_eq!(specs[3].argv, ["python3", "-m", "pytest", "-q", "tests/test_ok.py"]);
+    // Job directory is cleaned up.
+    assert!(!s.dir.path().join("state/jobs/att0001").exists());
+}
+
+#[test]
+fn refused_renew_stops_the_job_and_sends_nothing_more() {
+    let s = setup();
+    let mut t = fast();
+    t.renew_interval = Duration::from_millis(400);
+    let w = worker(s.mock(json!({"sleep_seconds": 30})), HostLauncher::default(), t);
+    s.hub.behavior.lock().unwrap().refuse_renew = true;
+    let started = Instant::now();
+    let r = run(&w, claim(s.task(&["read_inputs"], 120)));
+    assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert!(r.stopped_by_hub && r.terminal.is_none());
+    let events = s.hub.events();
+    check_events(&events, false);
+    assert_eq!(events.last().unwrap()["type"], "renew", "nothing may follow the refused renew");
+    assert!(events.iter().filter(|e| e["type"] == "progress").count() >= 1);
+    assert!(live_in_group(r.host_pid.unwrap()).is_empty());
+}
+
+#[test]
+fn deadline_interrupts_kills_and_reports_timeout() {
+    for (actions, retryable) in [(vec!["read_inputs", "run_scoped_tests"], true), (vec!["read_inputs", "edit_sandbox"], false)] {
+        let s = setup();
+        let w = worker(s.fake_claude("fake-stubborn.sh"), HostLauncher::default(), fast());
+        let started = Instant::now();
+        let r = run(&w, claim(s.task(&actions, 1)));
+        assert!(started.elapsed() < Duration::from_secs(8), "took {:?}", started.elapsed());
+        let events = s.hub.events();
+        check_events(&events, true);
+        let f = &events.last().unwrap()["failure"];
+        assert_eq!(f["category"], "timeout");
+        assert_eq!(f["retryable"], json!(retryable));
+        let pgid = r.host_pid.unwrap();
+        assert!(live_in_group(pgid).is_empty(), "survivors: {:?}", live_in_group(pgid));
+    }
+}
+
+#[test]
+fn local_policy_refusals_never_launch_anything() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), fast());
+    let base = claim(s.task(&["read_inputs"], 60));
+    let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("not test-worker", Box::new(|c| c["plan"]["worker_id"] = json!("other-worker"))),
+        ("not configured", Box::new(|c| c["plan"]["adapter"] = json!("codex"))),
+        ("allowed_adapters", Box::new(|c| c["task"]["allowed_adapters"] = json!(["codex"]))),
+        ("Project", Box::new(|c| c["task"]["project"] = json!("secret-project"))),
+        ("local_only", Box::new(|c| c["task"]["classification"] = json!("local_only"))),
+        ("outside", Box::new(|c| c["task"]["allowed_actions"] = json!(["read_inputs", "push_branch"]))),
+        ("Tools", Box::new(|c| c["task"]["required_tools"] = json!(["git", "docker"]))),
+        ("relative path", Box::new(|c| c["task"]["inputs"] = json!(["../../etc/shadow"]))),
+        ("safe identifier", Box::new(|c| c["attempt_id"] = json!("../escape"))),
+    ];
+    for (i, (want, edit)) in cases.into_iter().enumerate() {
+        let mut c = base.clone();
+        c["lease_id"] = json!(format!("lease{i}"));
+        edit(&mut c);
+        let r = run(&w, c);
+        let t = r.terminal.expect("a terminal failure");
+        assert_eq!(t["seq"], 1);
+        assert_eq!(t["failure"]["category"], "sandbox_violation");
+        assert_eq!(t["failure"]["retryable"], false);
+        assert!(t["failure"]["detail"].as_str().unwrap().contains(want), "{want}: {}", t["failure"]["detail"]);
+        assert!(validate(&load_schema("lease-event"), &t).is_empty());
+    }
+    assert!(launcher.specs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn credentials_never_reach_the_hub_and_patches_are_returned() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.fake_claude("fake-claude.sh"), launcher.clone(), fast());
+    let r = run(&w, claim(s.task(&["read_inputs", "edit_sandbox", "return_patch"], 60)));
+    let t = r.terminal.unwrap();
+    assert_eq!(t["type"], "result");
+    assert_eq!(t["result"]["outcome"], "patch");
+    assert_eq!(t["usage"]["source"], "client_estimate");
+    assert!(t["progress"].as_str().unwrap().contains("[REDACTED]"));
+
+    let artifacts = s.hub.artifacts();
+    let patch = artifacts.iter().find(|a| a["kind"] == "patch").unwrap()["content"].as_str().unwrap().to_string();
+    assert!(patch.contains("+edited by agent [REDACTED]"), "{patch}");
+    assert_eq!(t["result"]["patch_digest"], json!(util::sha256_digest(patch.as_bytes())));
+
+    for req in s.hub.requests.lock().unwrap().iter() {
+        assert!(!req.raw_body.contains(SECRET), "credential leaked to {}", req.path);
+        assert!(!req.raw_body.contains(TOKEN), "worker token leaked to {}", req.path);
+    }
+    let events = s.hub.events();
+    check_events(&events, true);
+    assert!(events.iter().any(|e| e["type"] == "progress" && e["progress"].as_str().unwrap().contains("[REDACTED]")));
+
+    // The credential is in the agent's environment only, and egress is the provider.
+    let spec = &launcher.specs.lock().unwrap()[0];
+    assert!(spec.env.contains(&("ANTHROPIC_API_KEY".into(), SECRET.into())));
+    assert!(spec.env.contains(&("HTTPS_PROXY".into(), PROXY_URL.into())));
+    assert_eq!(spec.egress, Egress::Allow(vec![Destination::parse("api.anthropic.com:443").unwrap()]));
+    assert!(spec.argv.iter().any(|a| a.contains("Check the demo project")));
+    assert!(!spec.argv.iter().any(|a| a.contains(SECRET) || a.contains(TOKEN)));
+}
+
+#[test]
+fn denied_egress_is_a_sandbox_violation() {
+    let s = setup();
+    let launcher = HostLauncher { denied: vec!["evil.example.com:443".into()], ..Default::default() };
+    let w = worker(s.mock(Value::Null), launcher, fast());
+    let t = run(&w, claim(s.task(&["read_inputs"], 60))).terminal.unwrap();
+    assert_eq!(t["failure"]["category"], "sandbox_violation");
+    assert_eq!(t["failure"]["retryable"], false);
+    assert!(t["failure"]["detail"].as_str().unwrap().contains("evil.example.com:443"));
+}
+
+#[test]
+fn rate_limit_is_reported_and_persists_in_the_heartbeat() {
+    let s = setup();
+    let config = s.mock(json!({"rate_limited": {"resets_in_seconds": 600}}));
+    let w = worker(config.clone(), HostLauncher::default(), fast());
+    let t = run(&w, claim(s.task(&["read_inputs"], 60))).terminal.unwrap();
+    assert_eq!(t["failure"]["category"], "rate_limited");
+    assert_eq!(t["failure"]["retryable"], true);
+    let resets = util::parse_time(t["failure"]["resets_at"].as_str().unwrap()).unwrap();
+    assert!((resets - util::now_unix() - 600).abs() < 30);
+
+    // A fresh worker (a later run) still reports the limit from state_dir.
+    let w2 = worker(config, HostLauncher::default(), fast());
+    let hb = w2.heartbeat_body();
+    assert!(validate(&load_schema("worker-capabilities"), &hb).is_empty());
+    assert_eq!(hb["adapters"][0]["state"], "rate_limited");
+    assert_eq!(hb["adapters"][0]["quota"]["resets_at"], t["failure"]["resets_at"]);
+    // And refuses a lease for it locally.
+    let mut c = claim(s.task(&["read_inputs"], 60));
+    c["lease_id"] = json!("lease0002");
+    let t2 = run(&w2, c).terminal.unwrap();
+    assert_eq!(t2["failure"]["category"], "sandbox_violation");
+    assert!(t2["failure"]["detail"].as_str().unwrap().contains("rate_limited"));
+}
+
+#[test]
+fn heartbeat_shape_and_states() {
+    let s = setup();
+    let mut cfg = s.config(
+        json!([
+            {"adapter": "claude-code", "kind": "claude-code", "account_alias": "relay-test-claude",
+             "binary": fixtures().join("fake-claude.sh"), "tested_versions": ["9.9.9"],
+             "egress": ["api.anthropic.com:443"], "credential": {"env": "ANTHROPIC_API_KEY", "file": s.dir.path().join("claude.key")}},
+            {"adapter": "codex", "kind": "mock", "account_alias": "personal"},
+            {"adapter": "ollama", "kind": "local", "account_alias": "local", "model": "m", "endpoint": "127.0.0.1:1"}
+        ]),
+        false,
+    );
+    cfg.slots = 2;
+    let schema = load_schema("worker-capabilities");
+    let w = Worker::new(cfg.clone(), TOKEN.into(), Box::new(HostLauncher::default()), fast(), Err("no namespaces".into()));
+    let hb = w.heartbeat_body();
+    assert!(validate(&schema, &hb).is_empty(), "{:?}", validate(&schema, &hb));
+    assert_eq!(hb["sandbox"], "none");
+    assert_eq!(hb["slots"], json!({"total": 2, "busy": 0}));
+    assert_eq!(hb["projects"], json!(["demo"]));
+    let a = hb["adapters"].as_array().unwrap();
+    assert_eq!((a[0]["version"].as_str(), a[0]["state"].as_str(), a[0]["egress"].as_str()), (Some("2.1.12"), Some("disabled"), Some("provider_only")));
+    assert_eq!((a[1]["version"].as_str(), a[1]["state"].as_str(), a[1]["egress"].as_str()), (Some("0.0.0-synthetic"), Some("ready"), Some("none")));
+    assert_eq!((a[2]["state"].as_str(), a[2]["egress"].as_str()), (Some("disabled"), Some("none")));
+    let w = Worker::new(cfg, TOKEN.into(), Box::new(HostLauncher::default()), fast(), Ok(()));
+    assert_eq!(w.heartbeat_body()["sandbox"], "os_native");
+    assert!(!w.heartbeat_body().to_string().contains(TOKEN));
+}
+
+#[test]
+fn memory_token_adds_the_hub_as_the_only_destination() {
+    let s = setup();
+    let mut cfg = s.mock(Value::Null);
+    cfg.keep_jobs = true;
+    let launcher = HostLauncher::default();
+    let w = worker(cfg, launcher.clone(), fast());
+    let mut c = claim(s.task(&["read_inputs"], 60));
+    c["memory_token"] = json!("lease0001.0123456789abcdef0123456789abcdef");
+    let r = run(&w, c);
+    assert_eq!(r.terminal.unwrap()["type"], "result");
+    let spec = launcher.specs.lock().unwrap()[0].clone();
+    assert!(spec.env.contains(&("RELAY_LEASE_TOKEN".into(), "lease0001.0123456789abcdef0123456789abcdef".into())));
+    assert!(spec.env.contains(&("HTTP_PROXY".into(), PROXY_URL.into())));
+    let hub = Destination::parse(s.hub.url.trim_start_matches("http://")).unwrap();
+    assert_eq!(spec.egress, Egress::Allow(vec![hub]));
+    let job: Value = serde_json::from_str(&std::fs::read_to_string(r.job_dir.join("job/job.json")).unwrap()).unwrap();
+    assert_eq!(job["hub_url"], json!(s.hub.url));
+    assert_eq!(job["lease_id"], "lease0001");
+    assert!(job.get("memory_token").is_none());
+    let prompt = std::fs::read_to_string(r.job_dir.join("job/prompt.md")).unwrap();
+    assert!(prompt.contains("Check the demo project") && !prompt.contains("lease0001.0123"));
+    // The clone is at the base commit with hooks disabled and no origin remote.
+    let work = r.job_dir.join("work");
+    assert_eq!(git(&work, &["-c", "safe.directory=*", "rev-parse", "HEAD"]), s.commit);
+    assert_eq!(git(&work, &["-c", "safe.directory=*", "remote"]), "");
+    for req in s.hub.requests.lock().unwrap().iter() {
+        assert!(!req.raw_body.contains("0123456789abcdef0123456789abcdef"), "memory token leaked");
+    }
+}
+
+#[test]
+fn prompt_never_contains_tokens_and_lists_limits() {
+    let task: TaskView = serde_json::from_value(json!({
+        "objective": "Fix it", "inputs": ["a.py"], "allowed_actions": ["read_inputs", "return_patch"],
+        "limits": {"wall_seconds": 900, "max_cost_usd": 3}
+    }))
+    .unwrap();
+    let p = render_prompt(&task);
+    assert!(p.contains("Fix it") && p.contains("- a.py") && p.contains("900 seconds") && p.contains("return_patch"));
+    assert!(task.test_inputs().is_empty());
+    let t: TaskView = serde_json::from_value(json!({"inputs": ["tests/x.py", "pkg/test_y.py", "src/z.py"]})).unwrap();
+    assert_eq!(t.test_inputs(), ["tests/x.py", "pkg/test_y.py"]);
+}

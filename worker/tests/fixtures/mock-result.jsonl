@@ -1,0 +1,2 @@
+{"type": "progress", "text": "Mock agent read the job"}
+{"type": "result", "outcome": "no_change", "handoff_id": "ho_5f1a3e0b1f0c4b6e9d1c2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d", "usage": {"source": "client_estimate", "input_tokens": 0, "output_tokens": 0, "cost_usd": 0}}

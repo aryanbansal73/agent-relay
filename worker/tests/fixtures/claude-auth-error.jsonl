@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","cwd":"/work","session_id":"9f8e","tools":["Read"],"model":"claude-opus-5-5","permissionMode":"dontAsk","apiKeySource":"ANTHROPIC_API_KEY"}
+{"type":"result","subtype":"success","is_error":true,"duration_ms":420,"num_turns":1,"result":"Invalid API key · Fix external API key","session_id":"9f8e","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}}
