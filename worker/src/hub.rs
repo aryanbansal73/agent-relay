@@ -193,6 +193,16 @@ pub struct Hub {
     pub leases: Arc<LeaseBook>,
 }
 
+/// See [`Hub::device_refusal`]. Plain bearer-token workers keep their phase 3 behavior.
+pub fn device_refusal(mtls: bool, result: Result<Value, HubError>) -> Result<Value, HubError> {
+    match result {
+        Err(HubError::Status(403, detail)) if mtls => {
+            Err(HubError::LeaseGone(format!("the hub refused this device: {detail}")))
+        }
+        other => other,
+    }
+}
+
 pub fn is_lease_gone(status: u16, detail: &str) -> bool {
     let d = detail.to_ascii_lowercase();
     status == 409 && (d.contains("lease no longer active") || d.contains("lease expired"))
@@ -227,6 +237,13 @@ impl Hub {
         }
     }
 
+    /// Over mutual TLS a 403 on a lease request means the hub no longer accepts this device for
+    /// the lease (revoked or expired certificate, or a lease it did not issue to it): the lease
+    /// is gone, and the supervisor must stop the sandbox now rather than when the lease times out.
+    fn device_refusal(&self, result: Result<Value, HubError>) -> Result<Value, HubError> {
+        device_refusal(self.transport.is_mtls(), result)
+    }
+
     /// `POST /v1/workers/heartbeat`. Returns the hub's answer (`accepted`, `limits`).
     pub fn heartbeat(&self, body: &Value) -> Result<Value, HubError> {
         self.post("/v1/workers/heartbeat", body)
@@ -248,7 +265,7 @@ impl Hub {
         }
         let timeout = self.lease_guard(lease_id)?;
         let sent = std::time::Instant::now();
-        let result = self.transport.post_json(&format!("/v1/leases/{lease_id}/events"), body, timeout);
+        let result = self.device_refusal(self.transport.post_json(&format!("/v1/leases/{lease_id}/events"), body, timeout));
         self.note(lease_id, &result);
         if result.is_ok() && body.get("type").and_then(Value::as_str) == Some("renew") {
             self.leases.renewed(lease_id, sent);
@@ -262,7 +279,11 @@ impl Hub {
             return Err(HubError::Transport("unsafe lease id".into()));
         }
         let timeout = self.lease_guard(lease_id)?;
-        let result = self.transport.post_json(&format!("/v1/leases/{lease_id}/artifacts"), &json!({ "kind": kind, "content": content }), timeout);
+        let result = self.device_refusal(self.transport.post_json(
+            &format!("/v1/leases/{lease_id}/artifacts"),
+            &json!({ "kind": kind, "content": content }),
+            timeout,
+        ));
         self.note(lease_id, &result);
         let v = result?;
         let digest = v.get("digest").and_then(Value::as_str).unwrap_or("").to_string();
@@ -325,6 +346,16 @@ pub fn send_event(hub: &Hub, lease_id: &str, body: &Value, attempts: u32) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_403_on_a_lease_over_mutual_tls_ends_the_lease() {
+        let refused = || Err(HubError::Status(403, "Device certificate revoked".into()));
+        assert!(matches!(device_refusal(true, refused()), Err(HubError::LeaseGone(d)) if d.contains("revoked")));
+        assert!(matches!(device_refusal(false, refused()), Err(HubError::Status(403, _))));
+        assert!(matches!(device_refusal(true, Err(HubError::Status(409, "x".into()))), Err(HubError::Status(409, _))));
+        assert!(matches!(device_refusal(true, Err(HubError::Transport("x".into()))), Err(HubError::Transport(_))));
+        assert!(device_refusal(true, Ok(json!({}))).is_ok());
+    }
 
     #[test]
     fn lease_gone_matches_both_hub_messages() {

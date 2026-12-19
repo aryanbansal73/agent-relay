@@ -11,7 +11,7 @@ This note is for the next session that picks up the work. Branch `phase-3` is st
 Checks, from the repo root:
 
 ```sh
-cargo test --manifest-path worker/Cargo.toml        # 90 tests
+cargo test --manifest-path worker/Cargo.toml        # 92 tests
 python -m pytest -q                                 # 116 tests, includes the real sandbox end to end
 python scripts/validate_examples.py
 ```
@@ -21,7 +21,7 @@ The end-to-end tests need Linux with unprivileged user namespaces (`sudo sysctl 
 ## Not proven yet
 
 - No run with a real Claude Code or Codex CLI. Only fake CLIs in `tests/fixtures/`.
-- The hub and worker halves of phase 4 were each tested against an emulation of the other side, never against each other.
+- Phase 4 now runs end to end, hub against worker, in `tests/test_phase4_e2e.py` (see [pairing-protocol.md](pairing-protocol.md#testing-notes)). Still unproven: two machines on separate networks, a hub restart while a lease runs, a worker offline for longer than its certificate lifetime, and rotating the hub CA.
 - Two machines on separate networks.
 
 ## Open security findings (from a review with working proofs of concept)

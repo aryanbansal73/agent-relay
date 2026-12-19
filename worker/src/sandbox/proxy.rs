@@ -54,8 +54,13 @@ pub(crate) fn splice_limited<A: Duplex, B: Duplex>(a: A, b: B, to_b: &[u8], up_l
     }
     let up = std::thread::spawn(move || {
         let mut a = a;
-        let _ = io::copy(&mut Read::by_ref(&mut a).take(up_limit.unwrap_or(u64::MAX)), &mut b);
-        b.shut(Shutdown::Write);
+        let copied = io::copy(&mut Read::by_ref(&mut a).take(up_limit.unwrap_or(u64::MAX)), &mut b).unwrap_or(0);
+        // A request whose declared body is complete must not be followed by a half-close: some
+        // servers (uvicorn) treat EOF on the read side as a disconnect and drop the answer. The
+        // head carries `Connection: close`, so the upstream ends the exchange itself.
+        if up_limit.is_none_or(|limit| copied < limit) {
+            b.shut(Shutdown::Write);
+        }
     });
     let _ = io::copy(&mut b2, &mut a2);
     a2.shut(Shutdown::Write);
@@ -408,5 +413,34 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 403"), "{reply:?}");
         assert!(upstream.accept().is_err(), "the pipelined bytes reached the upstream");
         assert_eq!(proxy.denied(), vec!["invalid-request".to_string()]);
+    }
+    #[test]
+    fn a_complete_request_is_not_half_closed_before_the_answer() {
+        // Regression: the proxy shut the upstream's write side as soon as the request was sent,
+        // and uvicorn drops the answer of a request whose peer sent EOF.
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(b"GET /a"));
+            std::thread::sleep(Duration::from_millis(300));
+            // Still open for writing: the proxy must not have sent EOF to us in the meantime.
+            s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            let eof = matches!(s.read(&mut buf), Ok(0));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            eof
+        });
+        let (_d, path) = socket_path("halfclose");
+        let proxy = Proxy::start(&path, vec![Destination::parse(&format!("127.0.0.1:{port}")).unwrap()], None).unwrap();
+        let mut c = UnixStream::connect(&path).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(format!("GET http://127.0.0.1:{port}/a HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+        let mut reply = String::new();
+        let _ = c.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.ends_with("ok"), "{reply:?}");
+        assert!(!server.join().unwrap(), "the upstream saw EOF before it answered");
+        drop(proxy);
     }
 }
