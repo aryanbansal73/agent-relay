@@ -136,6 +136,15 @@ class Memory:
             """, (project, time(), match))
             return [json.loads(row[0]) for row in rows]
 
+    def by_attempt(self, project, attempt_id):
+        """Owner reconciliation: every handoff recorded by one attempt, expired ones included."""
+        with self._lock, self._db as db:
+            rows = db.execute("""
+                SELECT d.body FROM handoffs h JOIN documents d ON d.rowid = h.id
+                WHERE h.project = ? AND json_extract(d.body, '$.attempt_id') = ? ORDER BY h.id
+            """, (project, attempt_id))
+            return [json.loads(row[0]) for row in rows]
+
     def artifact(self, principal, project, digest):
         with self._scope(principal, project) as db:
             row = db.execute("""

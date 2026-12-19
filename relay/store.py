@@ -9,7 +9,7 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import routing
+from . import reconcile, routing
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 2
@@ -175,6 +175,8 @@ class Store:
         """Re-plan every task that waits in queued with no worker. An identical plan is kept."""
         if not self._routed:
             return
+        # Expired leases turn uncertain; safe tasks with attempts left are re-planned (phase 4).
+        reconcile.sweep(self, db)
         rows = db.execute("""
             SELECT task_id, task, plan, version FROM tasks
             WHERE status = 'queued' AND worker_id IS NULL ORDER BY rowid
