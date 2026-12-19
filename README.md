@@ -4,6 +4,8 @@ Give one task to a coordinator, review its proposed assignments, and let Claude 
 
 **Phase 2 · Local shared memory.** Two simulated adapters can pass a failing input across separate approved tasks and reproduce a real bug in a bundled synthetic parser. They never call external providers or execute commands from memory. [Try the two-agent demo](docs/handoff-demo.md) after starting the hub below. Phase 3 is in progress: the same demo can [run in a sandboxed worker](#run-a-sandboxed-worker). It is tested with mock agents and fake CLIs, not yet with real Claude Code or Codex accounts. The architecture describes the wider plan.
 
+**macOS** · [Run a text task with a ChatGPT or Claude subscription](docs/macos.md) and verify the bundled parser example.
+
 ## Run the local demo
 
 From the checkout root, use Python 3.12 in two terminals. Start the hub in the first.

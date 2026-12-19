@@ -33,6 +33,9 @@ def is_local(worker, entry):
 
 def cap_problem(task, worker, entry):
     """Why this pair cannot hold the task's cost limit as a hard cap, or None."""
+    if "subscription_invocations" in task.get("limits", {}):
+        from .subscription import eligible
+        return None if eligible(task, worker, entry) else "Invalid subscription route"
     if is_local(worker, entry):
         return None
     cost = task.get("limits", {}).get("max_cost_usd", 0)
@@ -80,7 +83,7 @@ def project_spend(db, project, now):
 def claim_refusal(db, cap, task, fleet, worker_id, adapter, now):
     """The reason a claim would exceed the project's daily cap, or None when it may be granted."""
     _, spends = _profile(fleet, worker_id, adapter)
-    need = task["limits"]["max_cost_usd"] if spends else 0
+    need = task["limits"].get("max_cost_usd", 0) if spends else 0
     spent = project_spend(db, task["project"], now)
     if spent + need > cap + 1e-9:
         return (f"Project {task['project']} would exceed its daily budget of ${cap:.2f}: "
@@ -94,7 +97,7 @@ def start_attempt(db, fleet, task_id, attempt_id, worker_id, task, plan, now):
         INSERT INTO usage (attempt_id, task_id, project, adapter, worker_id, account_alias, day, started, reserved_usd)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (attempt_id, task_id, task["project"], plan["adapter"], worker_id, alias, day_of(now), now,
-          task["limits"]["max_cost_usd"] if spends else 0))
+          task["limits"].get("max_cost_usd", 0) if spends else 0))
 
 
 def record_usage(db, attempt_id, usage, now):

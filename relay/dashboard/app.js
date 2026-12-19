@@ -120,7 +120,7 @@ async function taskView(id) {
     section("Envelope", el("pre", {}, JSON.stringify(read.task, null, 2))),
     section("Plan and rationale", el("pre", {}, JSON.stringify(read.plan, null, 2))),
     read.cost || read.spend ? section("Cost", el("pre", {}, JSON.stringify(read.cost || read.spend, null, 2))) : null,
-    el("p", {}, `Cost limit: ${text((read.task.limits || {}).max_cost_usd)} USD`),
+    el("p", {}, read.task.limits?.subscription_invocations ? "One subscription invocation · no USD cap" : `Cost limit: ${text((read.task.limits || {}).max_cost_usd)} USD`),
   ];
   if (read.eligible) {
     out.push(section("Eligible pairs (manual assignment)", table(["Worker", "Adapter", "Reason", ""],

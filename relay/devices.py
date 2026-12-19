@@ -121,6 +121,8 @@ class Devices:
     def pairing_code(self, worker_id):
         if not re.fullmatch(SLUG, worker_id or ""):
             raise Refused(422, "worker_id must be a slug")
+        if worker_id.startswith("mac-cli-"):
+            raise Refused(422, "Reserved local subscription worker")
         if worker_id == MOCK_WORKER["worker_id"]:
             raise Refused(422, "local-mock is reserved for the built-in mock worker")
         code = new_code()

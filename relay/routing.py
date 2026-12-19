@@ -68,6 +68,11 @@ def _pair_problem(worker, entry, limits, now):
 def _egress_problem(task, worker, entry):
     """Checks 4 and 5: isolation, then egress for the task's classification."""
     name = f"{worker['worker_id']}/{entry['adapter']}"
+    if "subscription_invocations" in task.get("limits", {}) or worker["worker_id"].startswith("mac-cli-"):
+        from .subscription import eligible
+        if eligible(task, worker, entry):
+            return None
+        return 4, "macOS subscriptions accept only locally confirmed, text-only reports"
     if not _mock(worker) and worker.get("sandbox", "none") == "none":
         return 4, f"{worker['worker_id']} reports no sandbox, and unsupported isolation blocks dispatch"
     egress, classification = entry.get("egress"), task.get("classification")

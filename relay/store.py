@@ -368,7 +368,7 @@ class Store:
             pipelines.advance(self, db)
             return self._read(db, task_id)
 
-    def _claimable(self, db, worker_id):
+    def _claimable(self, db, worker_id, task_id=None):
         if control.paused(db):
             return None
         rows = db.execute("""
@@ -377,6 +377,8 @@ class Store:
         """, (worker_id,)).fetchall()
         fleet, limits, now = self._fleet(db), self._limits(db), self._now()
         for row in rows:
+            if task_id is not None and task_id != row["task_id"]:
+                continue
             task, plan = json.loads(row["task"]), json.loads(row["plan"])
             # The approved pair must still pass every check, so a limited adapter receives no lease.
             narrowed, _ = pipelines.narrow(db, row["task_id"], task)
@@ -389,7 +391,7 @@ class Store:
                 return row
         return None
 
-    def claim(self, worker_id):
+    def claim(self, worker_id, *, task_id=None):
         with self._transaction() as db:
             now = self._now()
             if self._routed and worker_id != routing.MOCK_WORKER["worker_id"]:
@@ -400,7 +402,7 @@ class Store:
                     raise WorkerRefused(409, f"Worker {worker_id} has no heartbeat in the last "
                                              f"{routing.HEARTBEAT_TTL} seconds: send one before claiming")
             self._refresh(db)
-            row = self._claimable(db, worker_id)
+            row = self._claimable(db, worker_id, task_id)
             if row is None:
                 return None
             task = json.loads(row["task"])
