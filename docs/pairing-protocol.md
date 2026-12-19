@@ -35,7 +35,7 @@ TLS is terminated by the hub process with the Python `ssl` module and certificat
 ## Renewal and revocation
 
 - **Renewal.** When less than a third of its certificate's lifetime remains, the worker generates a new key and sends `POST /v1/devices/renew` `{"csr_pem"}` over mutual TLS with its current certificate. The hub issues a new 24-hour certificate for the same device, records it, and answers `{"certificate_pem", "ca_pem"}`. The old certificate stays valid until it expires. Renewal is refused for revoked devices and for a CSR whose CN differs.
-- **Revocation.** `python -m relay devices revoke WORKER_ID` (`POST /v1/devices/{worker_id}/revoke`) marks the device and all its certificates revoked. The hub immediately expires every running lease of that device, which turns those tasks `uncertain`. A revoked worker ID can enroll again only with a new pairing code and a new key.
+- **Revocation.** `python -m relay devices revoke WORKER_ID` (`POST /v1/devices/{worker_id}/revoke`) marks the device and all its certificates revoked. The hub immediately expires every running lease of that device, which turns those tasks `uncertain`. A revoked worker ID can enroll again only with a new pairing code and a new key. A worker that is running a job stops at its next lease event: over mutual TLS a 403 on an event or artifact request ends the lease on the worker (sandbox stopped, results discarded) at once, without waiting for the lease timer.
 
 ## Device identity in the worker API
 
@@ -122,3 +122,10 @@ Errors are JSON `{"detail": "..."}`. On the owner listener the shared worker tok
 - The decision body's `device_fingerprint` is required to approve and optional to reject. A mismatch, or a decision on an enrollment that is not pending, gets 409.
 - `POST /v1/devices/{worker_id}/revoke` answers `{"worker_id", "state", "revoked_serials", "expired_leases", "replanned"}`. Besides expiring running leases, revocation drops the device's last heartbeat, so routing stops choosing it at once, and re-plans its queued and awaiting-approval tasks.
 - `GET /v1/tasks/{id}/reconcile` answers `{"task_id", "status", "attempt_id", "worker_id", "attempts", "max_attempts", "allowed_actions", "plan_digest", "handoffs", "digest"}` for any `uncertain` task and 409 otherwise. The digest covers the attempt, the plan digest and the handoffs, so removing a handoff makes an earlier digest stale. Safe tasks with no attempts left also stay `uncertain` and are resolved here. `retry` with no attempts left gets 409.
+
+## Testing notes
+
+- Unit and emulation tests: `tests/test_pairing.py`, `tests/test_mtls.py`, `tests/test_reconcile.py` (hub against synthetic devices) and `worker/src/pairing_tests.rs` (worker against a fake hub).
+- End to end: `tests/test_phase4_e2e.py` runs the real hub (owner app, mutual TLS worker listener, CA, owner CLI) against the real `relay-worker` binary and mock adapters. It proves: `relay pair`, `relay-worker enroll`, `relay devices approve`, then heartbeat, `run-once` and a memory-writing handoff task over mutual TLS to `review`; killing the worker mid-task (lease expiry, safe reassignment, `uncertain` plus `relay reconcile` for `propose_handoff` tasks, late results refused); revoking mid-task (sandbox stopped within seconds, heartbeat, claim and raw requests refused afterwards); certificate renewal with a 16 second lifetime across the original expiry; two enrolled workers with different account aliases that cannot claim, report or upload for each other, and a copied identity that the worker rejects.
+- The tests move the hub's clock forward instead of waiting out the 60 second lease, and shorten the certificate lifetime by patching `relay.ca.DEVICE_SECONDS` in the test process (the default stays 24 hours).
+- Not covered: two machines on separate networks, certificate expiry of a worker that was offline for longer than its certificate lifetime, and a hub restart while a lease is running.
