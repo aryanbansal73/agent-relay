@@ -11,7 +11,6 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import BaseModel, ConfigDict, Field
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .routing import MOCK_WORKER
 from .store import Store, WorkerRefused
@@ -21,6 +20,9 @@ from .memory_api import install_memory
 from .ca import CA
 from .device_api import HubContext, install_devices, refuse_device_ids_locally
 from .devices import Devices
+from .dashboard_api import Dashboard
+from .traces import Traces, install_traces
+from .triggers import HostGate, Triggers, install_triggers
 
 
 def schema(name):
@@ -72,12 +74,17 @@ def worker_token_for(master: str, worker_id: str) -> str:
     return f"rw1:{worker_id}:{mac}"
 
 
-def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None):
+def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None,
+               rp_id=None, origin=None, webhook_url=None, webhook_secret=None, github_owner=None):
     """The owner listener app. app.state.hub holds what relay.device_api.create_worker_app needs."""
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
     store = Store(path, clock=clock, routed=True)
     devices = Devices(str(path) + ".devices.sqlite", CA(ca_dir or Path(path).parent / "ca"), clock=clock)
+    dash = Dashboard(path, owner_token, store, clock=clock, rp_id=rp_id, origin=origin, webhook_url=webhook_url)
+    traces = Traces(str(path) + ".traces.sqlite", clock=clock)
+    triggers = Triggers(str(path) + ".triggers.sqlite", lambda key, task: store.submit(key, task), lambda t: validate(TASK, t),
+                        clock=clock)
     memory_path = Path(str(path) + ".memory.sqlite")
     bootstrap = not memory_path.exists()
     memory = Memory(memory_path)
@@ -88,24 +95,20 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
 
     @asynccontextmanager
     async def lifespan(app):
+        dash.start()
+        triggers.start()
         try:
             yield
         finally:
+            triggers.close()
+            traces.close()
+            dash.close()
             store.close()
             memory.close()
             devices.close()
 
     app = FastAPI(openapi_url=None, lifespan=lifespan)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
-
-    def require(token):
-        def authenticate(request: Request):
-            supplied = request.headers.get("authorization", "").encode()
-            if "origin" in request.headers or not secrets.compare_digest(
-                supplied, f"Bearer {token}".encode()
-            ):
-                raise HTTPException(403, "CLI authorization required")
-        return [Depends(authenticate)]
+    app.add_middleware(HostGate, allowed_hosts=["127.0.0.1", "localhost"])
 
     def worker_identity(request: Request) -> str:
         """The worker id the bearer credential speaks for."""
@@ -131,12 +134,17 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
         except KeyError:
             pass  # an unknown lease is reported by the store itself
 
-    owner = require(owner_token)
+    owner = dash.owner  # bearer token or dashboard session, see relay.dashboard_api
     worker = []
     hub = HubContext(store, memory, devices, secrets.token_bytes(32), worker_url)
     app.state.hub = hub
     issue_token = install_memory(app, store, memory, owner, key=hub.memory_key)
     install_devices(app, hub, owner)
+    dash.install(app)
+    app.state.dashboard = dash
+    install_traces(app, store, traces, owner)
+    install_triggers(app, triggers, owner, secret=webhook_secret, github_owner=github_owner)
+    app.state.triggers = triggers
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):
@@ -153,7 +161,9 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     @app.post("/v1/tasks", dependencies=owner)
     def submit(task: dict, idempotency_key: str = Header(pattern=r"^[\w.-]{1,128}$")):
         validate(TASK, task)
-        return store.submit(idempotency_key, task)
+        result = store.submit(idempotency_key, task)
+        dash.sync()
+        return result
 
     @app.get("/v1/limits", dependencies=owner)
     def limits():
@@ -168,8 +178,11 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
         return store.get(task_id)
 
     @app.post("/v1/tasks/{task_id}/decisions", dependencies=owner)
-    def decide(task_id: str, body: Decision):
-        return store.decide(task_id, body.digest, body.decision)
+    def decide(task_id: str, body: Decision, request: Request):
+        dash.before_decision(request, task_id, body.decision)
+        result = store.decide(task_id, body.digest, body.decision)
+        dash.after_decision(task_id, body.digest, body.decision)
+        return result
 
     @app.get("/v1/tasks/{task_id}/artifacts", dependencies=owner)
     def artifacts(task_id: str):

@@ -152,6 +152,7 @@ Tasks can also start from a GitHub label, a pull request comment or a schedule, 
 | Where to start | What it covers |
 | --- | --- |
 | [Architecture](docs/architecture.md) | Routing, worker protocol, storage, memory and recovery |
+| [Dashboard and phone approvals](docs/dashboard.md) | Browser login, passkeys, approval requests and notifier channels |
 | [Security model](docs/security.md) | Device pairing, credentials, network boundaries and incident response |
 | [Implementation plan](docs/roadmap.md) | Work packages, dependencies and release tests |
 | [Adapter contract](docs/adapters.md) | How Claude Code, Codex and local models are run headless, failure categories and quota-aware routing |

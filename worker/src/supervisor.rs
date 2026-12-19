@@ -182,6 +182,13 @@ pub struct JobReport {
     pub job_dir: PathBuf,
 }
 
+/// Renewal state carried through evidence collection, so the lease keeps being
+/// renewed (and its loss noticed) until the terminal event is sent.
+struct Ticker {
+    next: Instant,
+    gone: bool,
+}
+
 enum RunEnd {
     Exited(i32),
     LeaseGone,
@@ -201,6 +208,8 @@ pub struct Worker {
     pub probes: BTreeMap<String, Probe>,
     pub state: StateStore,
     pub busy: AtomicU32,
+    /// Attempt ids of the jobs running now (lease id for each), to refuse replayed claims.
+    running: Mutex<BTreeMap<String, String>>,
     /// Device certificate renewal (mutual TLS mode only).
     pub renewer: Option<crate::renew::Renewer>,
 }
@@ -232,7 +241,7 @@ impl Worker {
         let scratch = config.state_dir.join("probe-home");
         let probes = config.adapters.iter().map(|a| (a.adapter.clone(), adapters::probe(a, &scratch))).collect();
         let state = StateStore::new(&config.state_dir);
-        Self { config, hub, launcher, redactor, timings, sandbox, probes, state, busy: AtomicU32::new(0), renewer }
+        Self { config, hub, launcher, redactor, timings, sandbox, probes, state, busy: AtomicU32::new(0), running: Mutex::new(BTreeMap::new()), renewer }
     }
 
     /// The hub client for a config: bearer token over loopback HTTP, or
@@ -412,8 +421,12 @@ impl Worker {
         -> Result<(PathBuf, Option<String>), String> {
         let jobs = self.config.state_dir.join("jobs");
         std::fs::create_dir_all(&jobs).map_err(|e| format!("cannot create {}: {e}", jobs.display()))?;
-        set_mode(&self.config.state_dir, 0o755);
-        set_mode(&jobs, 0o755);
+        // Job data is private to us. When the supervisor is root and maps the agent to
+        // another host uid, that uid only needs to traverse state_dir and jobs/ (x, no
+        // listing); everything from the job directory down is chowned to it instead.
+        let traverse = if uid.is_some() { 0o711 } else { 0o700 };
+        set_mode(&self.config.state_dir, traverse);
+        set_mode(&jobs, traverse);
         let root = jobs.join(&claim.attempt_id);
         if root.exists() {
             force_remove(&root);
@@ -421,7 +434,7 @@ impl Worker {
         let (work, job, home) = (root.join("work"), root.join("job"), root.join("home"));
         for d in [&root, &work, &job, &home] {
             std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
-            set_mode(d, 0o755);
+            set_mode(d, 0o700);
         }
         for d in &inv.home_dirs {
             let _ = std::fs::create_dir_all(home.join(d));
@@ -462,8 +475,8 @@ impl Worker {
         write_file(&job.join("job.json"), &job_text)?;
         write_file(&job.join("prompt.md"), &render_prompt(task))?;
         if let Some(uid) = uid {
-            chown_tree(&work, uid, gid.unwrap_or(uid)).map_err(|e| format!("cannot chown work: {e}"))?;
-            chown_tree(&home, uid, gid.unwrap_or(uid)).map_err(|e| format!("cannot chown home: {e}"))?;
+            // The whole job tree (job/ is mounted read-only into the sandbox, so owning it grants no write).
+            chown_tree(&root, uid, gid.unwrap_or(uid)).map_err(|e| format!("cannot chown the job directory: {e}"))?;
         }
         Ok((root, base))
     }
@@ -519,17 +532,41 @@ impl Worker {
             self.log("refusing a claim with an unsafe lease id");
             return report;
         }
+        // A claim whose attempt is already running here is a replay or a hub fault. Starting it
+        // would wipe the running job's directory (prepare reuses jobs/<attempt_id>) and, via
+        // forget(), its lease tracking. The same lease: skip, sending nothing, since a terminal
+        // event would end the genuine run. Another lease: fail that lease only, launching nothing.
+        let duplicate = {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            match running.get(&claim.attempt_id) {
+                Some(lease) => Some(lease.clone()),
+                None => {
+                    running.insert(claim.attempt_id.clone(), claim.lease_id.clone());
+                    None
+                }
+            }
+        };
+        if let Some(running_lease) = duplicate {
+            self.log(&format!("refusing a duplicate claim: attempt {} is already running under lease {running_lease}", claim.attempt_id));
+            if running_lease != claim.lease_id {
+                let mut events = LeaseEvents::new(&claim.lease_id, &claim.attempt_id);
+                let f = Failure::new(FailureCategory::SandboxViolation, false, String::from("This attempt is already running on this worker."));
+                self.finish_failure(&mut events, &mut report, f, None);
+            }
+            return report;
+        }
         if let Some(t) = &claim.memory_token {
             self.redactor.add(t);
         }
         self.hub.leases.track(&claim.lease_id, claim.expires_at.as_deref());
         self.run_tracked(claim, started, &mut report);
         self.hub.leases.forget(&report.lease_id);
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&report.attempt_id);
         report
     }
 
     fn run_tracked(&self, claim: Claim, started: Instant, report: &mut JobReport) {
-        let mut events = LeaseEvents::new(&claim.lease_id, &claim.attempt_id);
+        let mut events = LeaseEvents::new(&claim.lease_id, &claim.attempt_id).with_trace(claim.valid_trace_id());
         let refuse = |events: &mut LeaseEvents, report: &mut JobReport, detail: String| {
             let f = Failure::new(FailureCategory::SandboxViolation, false, detail);
             self.finish_failure(events, report, f, None);
@@ -662,6 +699,9 @@ impl Worker {
         if let Some(token) = &claim.memory_token {
             env.push(("RELAY_LEASE_TOKEN".into(), token.clone()));
         }
+        if let Some(tp) = claim.valid_traceparent() {
+            env.push(("TRACEPARENT".into(), tp.to_string()));
+        }
         env.extend(inv.env.iter().cloned());
         let mut ro_binds = self.sandbox_ro_binds();
         ro_binds.extend(inv.ro_binds.iter().cloned());
@@ -787,9 +827,10 @@ impl Worker {
         // Evidence, each in its own no-network sandbox.
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(30));
         let evidence_timeout = remaining.min(Duration::from_secs(600));
+        let mut tk = Ticker { next: Instant::now() + self.timings.renew_interval, gone: false };
         let mut patch_digest = None;
         if let Some(base) = &base {
-            match self.collect_patch(&work, &job_dir, base, uid, gid, evidence_timeout) {
+            match self.collect_patch(&work, &job_dir, base, uid, gid, evidence_timeout, events, &mut tk) {
                 Ok(patch) if !patch.is_empty() && task.allows("return_patch") => {
                     let patch = self.redactor.redact(&patch);
                     if patch.len() > MAX_ARTIFACT_BYTES {
@@ -811,6 +852,10 @@ impl Worker {
                     }
                 }
                 Ok(_) => {}
+                Err(_) if tk.gone => {
+                    report.stopped_by_hub = true;
+                    return;
+                }
                 Err(e) => self.log(&format!("could not compute the patch: {e}")),
             }
         }
@@ -818,7 +863,7 @@ impl Worker {
         if task.allows("run_scoped_tests") && !tests.is_empty() && base.is_some() {
             let mut argv: Vec<String> = vec!["python3".into(), "-m".into(), "pytest".into(), "-q".into()];
             argv.extend(tests);
-            match self.evidence_run(&work, &job_dir, argv, uid, gid, evidence_timeout) {
+            match self.evidence_run(&work, &job_dir, argv, uid, gid, evidence_timeout, events, &mut tk) {
                 Ok((code, out)) => {
                     let log = format!("$ python3 -m pytest -q {}\n{}\n[exit {}]\n", task.test_inputs().join(" "), out, code);
                     let log = self.redactor.redact(&log);
@@ -831,6 +876,10 @@ impl Worker {
                         }
                         Err(e) => self.log(&format!("test log upload failed: {e}")),
                     }
+                }
+                Err(_) if tk.gone => {
+                    report.stopped_by_hub = true;
+                    return;
                 }
                 Err(e) => self.log(&format!("scoped tests could not run: {e}")),
             }
@@ -911,19 +960,9 @@ impl Worker {
                 self.stop(job);
                 return RunEnd::LeaseGone;
             }
-            if Instant::now() >= next_renew {
-                let body = Value::Object(events.next("renew"));
-                match send_event(&self.hub, &events.lease_id.clone(), &body, 2) {
-                    Err(HubError::LeaseGone(_)) => {
-                        self.stop_within(job, grace);
-                        return RunEnd::LeaseGone;
-                    }
-                    Err(e) => {
-                        self.log(&format!("renew failed: {e}"));
-                        next_renew = Instant::now() + retry;
-                    }
-                    Ok(_) => next_renew = Instant::now() + t.renew_interval,
-                }
+            if self.renew_if_due(events, &mut next_renew, retry).is_err() {
+                self.stop_within(job, grace);
+                return RunEnd::LeaseGone;
             }
             if pending.is_some() && last_progress.is_none_or(|p| p.elapsed() >= t.progress_interval) {
                 let text = pending.take().unwrap_or_default();
@@ -963,6 +1002,48 @@ impl Worker {
                     self.stop_within(job, grace);
                     return RunEnd::Exited(-1);
                 }
+            }
+        }
+    }
+
+    /// Send a `renew` event when one is due. Err means the hub says the lease is gone;
+    /// a failed send only schedules a quicker retry.
+    fn renew_if_due(&self, events: &mut LeaseEvents, next: &mut Instant, retry: Duration) -> Result<(), ()> {
+        if Instant::now() < *next {
+            return Ok(());
+        }
+        let body = Value::Object(events.next("renew"));
+        match send_event(&self.hub, &events.lease_id.clone(), &body, 2) {
+            Err(HubError::LeaseGone(_)) => Err(()),
+            Err(e) => {
+                self.log(&format!("renew failed: {e}"));
+                *next = Instant::now() + retry;
+                Ok(())
+            }
+            Ok(_) => {
+                *next = Instant::now() + self.timings.renew_interval;
+                Ok(())
+            }
+        }
+    }
+
+    /// Wait for an evidence job while keeping the lease renewed. `Ok(None)` is a timeout;
+    /// when the lease is lost or refused the job is stopped, `tk.gone` is set and Err returned.
+    fn wait_renewing(&self, job: &mut dyn Job, timeout: Duration, events: &mut LeaseEvents, tk: &mut Ticker) -> Result<Option<i32>, String> {
+        let end = Instant::now() + timeout;
+        let retry = (self.timings.renew_interval / 4).min(Duration::from_secs(2));
+        loop {
+            if self.hub.leases.is_lost(&events.lease_id) || self.renew_if_due(events, &mut tk.next, retry).is_err() {
+                tk.gone = true;
+                self.stop(job);
+                return Err("the lease is gone".into());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            if let Some(c) = job.wait_timeout(left.min(self.timings.poll)).map_err(|e| e.to_string())? {
+                return Ok(Some(c));
             }
         }
     }
@@ -1057,13 +1138,13 @@ impl Worker {
     }
 
     /// Run a command in a no-network sandbox; returns (exit code, stdout+stderr).
-    fn evidence_run(&self, work: &Path, job_dir: &Path, argv: Vec<String>, uid: Option<u32>, gid: Option<u32>, timeout: Duration)
+    fn evidence_run(&self, work: &Path, job_dir: &Path, argv: Vec<String>, uid: Option<u32>, gid: Option<u32>, timeout: Duration, events: &mut LeaseEvents, tk: &mut Ticker)
         -> Result<(i32, String), String> {
         let spec = self.evidence_spec(work, job_dir, argv, uid, gid);
         let mut job = self.launcher.launch(&spec).map_err(|e| e.to_string())?;
         let out = job.stdout().map(|o| std::thread::spawn(move || read_capped(o, 4 * MAX_ARTIFACT_BYTES)));
         let err = job.stderr().map(|o| std::thread::spawn(move || read_capped(o, MAX_ARTIFACT_BYTES)));
-        let code = match job.wait_timeout(timeout).map_err(|e| e.to_string())? {
+        let code = match self.wait_renewing(&mut *job, timeout, events, tk)? {
             Some(c) => c,
             None => {
                 self.stop(&mut *job);
@@ -1082,7 +1163,7 @@ impl Worker {
     }
 
     /// `git add -A` then `git diff --cached --binary <base>`, so new files are included.
-    fn collect_patch(&self, work: &Path, job_dir: &Path, base: &str, uid: Option<u32>, gid: Option<u32>, timeout: Duration)
+    fn collect_patch(&self, work: &Path, job_dir: &Path, base: &str, uid: Option<u32>, gid: Option<u32>, timeout: Duration, events: &mut LeaseEvents, tk: &mut Ticker)
         -> Result<String, String> {
         let git = |args: &[&str]| -> Vec<String> {
             let mut v: Vec<String> = ["git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
@@ -1092,7 +1173,7 @@ impl Worker {
             v.extend(args.iter().map(|s| s.to_string()));
             v
         };
-        let (code, out) = self.evidence_run(work, job_dir, git(&["add", "-A"]), uid, gid, timeout)?;
+        let (code, out) = self.evidence_run(work, job_dir, git(&["add", "-A"]), uid, gid, timeout, events, tk)?;
         if code != 0 {
             return Err(format!("git add exited {code}: {}", util::truncate_chars(&out, 300)));
         }
@@ -1101,7 +1182,7 @@ impl Worker {
         let mut job = self.launcher.launch(&spec).map_err(|e| e.to_string())?;
         let out = job.stdout().map(|o| std::thread::spawn(move || read_capped(o, 4 * MAX_ARTIFACT_BYTES)));
         let _err = job.stderr().map(|o| std::thread::spawn(move || read_capped(o, 64 * 1024)));
-        let code = match job.wait_timeout(timeout).map_err(|e| e.to_string())? {
+        let code = match self.wait_renewing(&mut *job, timeout, events, tk)? {
             Some(c) => c,
             None => {
                 self.stop(&mut *job);
@@ -1173,7 +1254,7 @@ fn read_capped(r: Box<dyn Read + Send>, max: usize) -> String {
 
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    set_mode(path, 0o644);
+    set_mode(path, 0o600);
     Ok(())
 }
 

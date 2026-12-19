@@ -209,6 +209,39 @@ fn mock_result_path_through_run_once() {
 }
 
 #[test]
+fn trace_context_reaches_events_and_the_agent_environment() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), fast());
+    let tid = "0123456789abcdef0123456789abcdef";
+    let tp = format!("00-{tid}-fedcba9876543210-01");
+    let mut c = claim(s.task(&["read_inputs"], 60));
+    c["trace_id"] = json!(tid);
+    c["traceparent"] = json!(tp);
+    run(&w, c);
+    let events = s.hub.events();
+    check_events(&events, true);
+    assert!(!events.is_empty() && events.iter().all(|e| e["trace_id"] == tid), "{events:?}");
+    let specs = launcher.specs.lock().unwrap().clone();
+    assert!(specs[0].env.iter().any(|(k, v)| k == "TRACEPARENT" && *v == tp));
+}
+
+#[test]
+fn malformed_trace_context_is_dropped() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), fast());
+    let mut c = claim(s.task(&["read_inputs"], 60));
+    c["trace_id"] = json!("not-hex");
+    c["traceparent"] = json!("00-zz-yy-01");
+    run(&w, c);
+    let events = s.hub.events();
+    assert!(events.iter().all(|e| e.get("trace_id").is_none()));
+    let specs = launcher.specs.lock().unwrap().clone();
+    assert!(!specs[0].env.iter().any(|(k, _)| k == "TRACEPARENT"));
+}
+
+#[test]
 fn refused_renew_stops_the_job_and_sends_nothing_more() {
     let s = setup();
     let mut t = fast();
@@ -444,4 +477,132 @@ fn prompt_never_contains_tokens_and_lists_limits() {
     assert!(task.test_inputs().is_empty());
     let t: TaskView = serde_json::from_value(json!({"inputs": ["tests/x.py", "pkg/test_y.py", "src/z.py"]})).unwrap();
     assert_eq!(t.test_inputs(), ["tests/x.py", "pkg/test_y.py"]);
+}
+
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn job_directories_are_private() {
+    use std::os::unix::fs::MetadataExt;
+    let s = setup();
+    let w = worker(s.config(json!([{"adapter": "claude-code", "kind": "mock", "account_alias": "personal"}]), true), HostLauncher::default(), fast());
+    let r = run(&w, claim(s.task(&["read_inputs"], 60)));
+    assert!(r.terminal.is_some());
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    let state = s.dir.path().join("state");
+    // A mapped agent uid (supervisor is root) may only traverse state_dir and jobs/.
+    let traverse = if root { 0o711 } else { 0o700 };
+    assert_eq!(mode_of(&state), traverse);
+    assert_eq!(mode_of(&state.join("jobs")), traverse);
+    for d in ["", "work", "job", "home"] {
+        assert_eq!(mode_of(&r.job_dir.join(d)), 0o700, "{d}");
+    }
+    for f in ["job.json", "prompt.md"] {
+        assert_eq!(mode_of(&r.job_dir.join("job").join(f)), 0o600, "{f}");
+    }
+    if root {
+        // Handed to the mapped uid, not opened to everybody.
+        for d in ["", "work", "job", "home", "job/job.json"] {
+            assert_eq!(std::fs::metadata(r.job_dir.join(d)).unwrap().uid(), 65534, "{d}");
+        }
+    }
+}
+
+#[test]
+fn a_claim_for_a_running_attempt_launches_nothing() {
+    let s = setup();
+    let launcher = HostLauncher::default();
+    let mut t = fast();
+    t.renew_interval = Duration::from_millis(500);
+    let w = worker(s.mock(json!({"sleep_seconds": 30})), launcher.clone(), t);
+    let task = s.task(&["read_inputs"], 120);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(&w, claim(task.clone())));
+        let t0 = Instant::now();
+        while launcher.specs.lock().unwrap().is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the first job never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Same lease replayed: skipped, nothing sent for it, the running job's directory is untouched.
+        let marker = w.config.state_dir.join("jobs/att0001/work/marker");
+        std::fs::write(&marker, "x").unwrap();
+        let before = s.hub.events().len();
+        let replay = run(&w, claim(task.clone()));
+        assert!(replay.terminal.is_none() && !replay.stopped_by_hub);
+        assert_eq!(s.hub.events().len(), before, "a replayed lease must not receive events");
+        assert!(marker.exists(), "the running job's directory was wiped");
+        // Same attempt under another lease: that lease fails, nothing launches.
+        let mut other = claim(task.clone());
+        other["lease_id"] = json!("lease0002");
+        let refused = run(&w, other);
+        let term = refused.terminal.expect("a failure event for the new lease");
+        assert_eq!(term["type"], "failure");
+        assert_eq!(term["lease_id"], "lease0002");
+        assert_eq!(term["failure"]["retryable"], json!(false));
+        assert_eq!(launcher.specs.lock().unwrap().len(), 1, "nothing may be launched for a duplicate");
+        assert!(marker.exists());
+        // The first run is untouched and still tracked; let the hub end it.
+        assert!(!w.hub.leases.is_lost("lease0001"));
+        s.hub.behavior.lock().unwrap().refuse_renew = true;
+        let r = first.join().unwrap();
+        assert!(r.stopped_by_hub);
+    });
+    // Once finished, the attempt id is free again.
+    assert!(w.running.lock().unwrap().is_empty());
+}
+
+/// A project whose single test takes `secs` seconds, so evidence collection is slow.
+fn slow_test_repo(s: &mut Setup, secs: u32) {
+    std::fs::write(s.repo.join("tests/test_ok.py"), format!("import time\n\ndef test_ok():\n    time.sleep({secs})\n")).unwrap();
+    git(&s.repo, &["add", "-A"]);
+    git(&s.repo, &["commit", "-q", "--amend", "-m", "slow"]);
+    s.commit = git(&s.repo, &["rev-parse", "HEAD"]);
+}
+
+#[test]
+fn lease_is_renewed_while_evidence_is_collected() {
+    let mut s = setup();
+    slow_test_repo(&mut s, 3);
+    let mut t = fast();
+    t.renew_interval = Duration::from_millis(500);
+    let w = worker(s.mock(Value::Null), HostLauncher::default(), t);
+    let r = run(&w, claim(s.task(&["read_inputs", "run_scoped_tests"], 120)));
+    assert_eq!(r.terminal.as_ref().unwrap()["type"], "result");
+    let events = s.hub.events();
+    check_events(&events, true);
+    // The agent exits at once, so these renewals were sent during the 3 s test run.
+    let renews = events.iter().filter(|e| e["type"] == "renew").count();
+    assert!(renews >= 3, "only {renews} renewals during evidence");
+    assert!(s.hub.artifacts().iter().any(|a| a["kind"] == "test_log"));
+}
+
+#[test]
+fn lease_refused_during_evidence_stops_the_run_and_sends_nothing_more() {
+    let mut s = setup();
+    slow_test_repo(&mut s, 30);
+    let mut t = fast();
+    t.renew_interval = Duration::from_millis(400);
+    let launcher = HostLauncher::default();
+    let w = worker(s.mock(Value::Null), launcher.clone(), t);
+    let started = Instant::now();
+    let r = std::thread::scope(|scope| {
+        let h = scope.spawn(|| run(&w, claim(s.task(&["read_inputs", "run_scoped_tests"], 120))));
+        // Flip the hub only once the scoped tests (agent, git add, git diff, pytest) are running.
+        while launcher.specs.lock().unwrap().len() < 4 {
+            assert!(started.elapsed() < Duration::from_secs(20), "pytest never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.hub.behavior.lock().unwrap().refuse_renew = true;
+        h.join().unwrap()
+    });
+    assert!(started.elapsed() < Duration::from_secs(15), "took {:?}", started.elapsed());
+    assert!(r.stopped_by_hub && r.terminal.is_none());
+    let events = s.hub.events();
+    check_events(&events, false);
+    assert_eq!(events.last().unwrap()["type"], "renew");
+    assert!(!s.hub.artifacts().iter().any(|a| a["kind"] == "test_log"));
 }
