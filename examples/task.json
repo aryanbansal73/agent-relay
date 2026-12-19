@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "project": "parser-demo",
+  "objective": "Reproduce the parser failure and propose a tested patch",
+  "base_commit": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "assisted",
+  "classification": "restricted",
+  "allowed_adapters": ["claude-code", "codex"],
+  "account_scope": "personal",
+  "required_tools": ["git", "python"],
+  "inputs": ["src/parser.py", "tests/test_parser.py"],
+  "allowed_actions": ["read_inputs", "edit_sandbox", "run_scoped_tests", "return_patch"],
+  "requires_approval": ["dispatch", "release_filtered_context"],
+  "limits": {"max_attempts": 2, "wall_seconds": 900, "max_cost_usd": 3}
+}
