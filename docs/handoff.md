@@ -26,7 +26,7 @@ The end-to-end tests need Linux with unprivileged user namespaces (`sudo sysctl 
 
 ## Open security findings (from a review with working proofs of concept)
 
-Do not run the worker from an interactive terminal or with real repositories or credentials until C1, H1 and H2 are fixed.
+**Status:** every finding in this table is fixed on `phase-3`, each with a regression test (see `git log`): sandbox `setsid`, no `/dev/tty` and a seccomp filter (C1, M1, L4), `O_NOFOLLOW` bounded reads of agent files (H1), host uid/gid 0 refused and `/proc/sys` read-only (H2), narrow mock binds (M2), resets clamped to 24 h plus `relay limits` / `relay clear-limits` (M3), per-worker tokens from `relay worker-token` (M4), proxy and forwarder connection caps and a whole-head deadline (M5), sized tmpfs and read-only `/dev` (M6), strict request framing (L1), `lstat`-based sweep (L2), private job directories (L3). The worker now refuses git older than 2.45.1 unless `RELAY_WORKER_ALLOW_OLD_GIT=1`. The sandbox also forbids nested namespaces, so an agent CLI that builds its own sandbox will not work inside it.
 
 | ID | Severity | Where | Problem | Fix |
 | --- | --- | --- | --- | --- |
