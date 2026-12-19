@@ -616,13 +616,14 @@ def test_p3_cancelling_a_running_task_stops_the_sandbox_at_its_next_lease_event(
     assert running["status"] == "running" and running["events"][0]["type"] == "progress"
     cancelled = hub.decide(current["task_id"], current["digest"], "cancel")
     assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
+    accepted = cancelled.json()["events"]  # a second progress event may have arrived just before the cancel
     out, err = process.communicate(timeout=60)  # the next progress or renew event is refused
     assert process.returncode == 0, err
     report = json.loads(out)
     assert report["stopped_by_hub"] is True and report["terminal"] is None
     final = hub.plan(current["task_id"])
     assert final["status"] == "cancelled"
-    assert [e["type"] for e in final["events"]] == [e["type"] for e in running["events"]]
+    assert final["events"] == accepted and {e["type"] for e in accepted} == {"progress"}
     assert e2e.processes_with(MOCK_AGENT) == []
 
 
