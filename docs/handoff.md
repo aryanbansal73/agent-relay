@@ -1,18 +1,18 @@
 # Handoff: state of the phase-3 branch (2026-12-19)
 
-This note is for the next session that picks up the work. Branch `phase-3` is stacked on PR #8 (`codex/scoped-handoffs`), which is stacked on PR #7 (`codex/local-task-loop`). No pull request is open for `phase-3` yet.
+This note is for the next session that picks up the work. PRs #7 and #8 are merged into `main`. Branch `phase-3` is PR #9 against `main`.
 
 ## Done and tested
 
 - **Phase 3**: Rust worker supervisor in `worker/` (Linux sandbox with user, mount, PID and network namespaces, allowlisting egress proxy, adapters for Claude Code, Codex, a local OpenAI-compatible model and the mocks), hub heartbeats, quota-aware routing, lease artifacts. Contract: [worker-protocol.md](worker-protocol.md).
 - **Phase 4**: hub CA, pairing codes, device certificates, mutual TLS worker listener, renewal, revocation, safe reassignment and reconciliation on the hub; enrollment, mTLS client, renewal, lease-loss stop and memory forwarder on the worker. Contract: [pairing-protocol.md](pairing-protocol.md).
-- **Phase 5**: contract only, [operator-protocol.md](operator-protocol.md). No code.
+- **Phase 5**: everything in [operator-protocol.md](operator-protocol.md), on the hub (`relay/policies.py`, `budgets.py`, `control.py`, `modes.py`, `operator_api.py`, `pipelines.py`, `steering.py`, `triggers.py`, `traces.py`, `dashboard_api.py`, `sessions.py`, `passkeys.py`, `approvals.py`, static UI in `relay/dashboard/`) and on the worker (trace propagation, steering delivery through `/job/steering.jsonl`). The dashboard and passkey ceremonies are tested only with a software authenticator, never in a real browser.
 
 Checks, from the repo root:
 
 ```sh
-cargo test --manifest-path worker/Cargo.toml        # 92 tests
-python -m pytest -q                                 # 116 tests, includes the real sandbox end to end
+cargo test --manifest-path worker/Cargo.toml        # 118 tests
+python -m pytest -q                                 # 319 tests, includes the real sandbox and phase 4 end to end
 python scripts/validate_examples.py
 ```
 
@@ -22,7 +22,7 @@ The end-to-end tests need Linux with unprivileged user namespaces (`sudo sysctl 
 
 - No run with a real Claude Code or Codex CLI. Only fake CLIs in `tests/fixtures/`.
 - Phase 4 now runs end to end, hub against worker, in `tests/test_phase4_e2e.py` (see [pairing-protocol.md](pairing-protocol.md#testing-notes)). Still unproven: two machines on separate networks, a hub restart while a lease runs, a worker offline for longer than its certificate lifetime, and rotating the hub CA.
-- Two machines on separate networks.
+- The dashboard in a real browser, and passkeys with a real authenticator.
 
 ## Open security findings (from a review with working proofs of concept)
 
@@ -48,7 +48,10 @@ Also: redact or validate agent-supplied `handoff_id` and `resets_at`; drop `safe
 
 ## Suggested next steps, in order
 
-1. Fix C1, H1, H2, then the rest of the table, each with a regression test.
-2. Run phase 4 end to end: real hub `serve --worker-listen` plus real `relay-worker enroll`, heartbeat and run-once over mutual TLS, unplug mid-task, revoke mid-task, renewal with a short certificate lifetime, two workers with different account aliases.
-3. Build phase 5 from [operator-protocol.md](operator-protocol.md): modes and policies, budgets, pause and stop, pipelines and costs; steering, triggers and traces; the dashboard, sessions and passkey approvals.
-4. Test with real Claude Code and Codex CLIs on dedicated test accounts.
+Steps 1 to 3 of the previous list (security fixes, phase 4 end to end, phase 5) are done.
+
+1. Test with real Claude Code and Codex CLIs on dedicated test accounts.
+2. Open the dashboard in a real browser and register a real passkey; approve a restricted task from a phone.
+3. Two machines on separate networks (for example over Tailscale), including a hub restart while a lease runs and a worker offline longer than its certificate lifetime.
+4. Decide on Codex and budgets: per the contract, only adapters that enforce a hard cap (`claude-code`, local, mocks) may take a task with `max_cost_usd > 0`, so a cloud `codex exec` adapter never receives a task in v1. If that is not intended, add a hard-cap capability to the heartbeat.
+5. The passkey challenge covers request, digest and nonce but not the approve/reject choice (see docs/dashboard.md); consider binding the decision into the challenge.
