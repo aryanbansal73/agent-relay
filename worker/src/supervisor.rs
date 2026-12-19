@@ -8,6 +8,7 @@ use crate::hub::{send_event, Claim, Hub, HubError, LeaseEvents};
 use crate::launcher::{Job, Launcher, SandboxLauncher};
 use crate::redact::{self, Redactor};
 use crate::sandbox::{Egress, Limits, SandboxSpec};
+use crate::steering::Steering;
 use crate::util;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -753,7 +754,9 @@ impl Worker {
             std::thread::spawn(move || read_tail(err, tail));
         }
 
-        let end = self.supervise(&mut *job, &mut *parser, &mut summary, &rx, deadline, grace, events);
+        let owner = uid.map(|u| (u, gid.unwrap_or(u)));
+        let mut steering = Steering::new(&job_dir, owner, adapter.kind == AdapterKind::Mock);
+        let end = self.supervise(&mut *job, &mut *parser, &mut summary, &rx, deadline, grace, events, &mut steering);
         let denied = job.denied_destinations();
         let exit_code = match &end {
             RunEnd::Exited(c) => Some(*c),
@@ -937,6 +940,7 @@ impl Worker {
         deadline: Instant,
         grace: Duration,
         events: &mut LeaseEvents,
+        steering: &mut Steering,
     ) -> RunEnd {
         let t = &self.timings;
         // After a failed renewal, try again soon: the lease is lost if no
@@ -960,9 +964,16 @@ impl Worker {
                 self.stop(job);
                 return RunEnd::LeaseGone;
             }
-            if self.renew_if_due(events, &mut next_renew, retry).is_err() {
-                self.stop_within(job, grace);
-                return RunEnd::LeaseGone;
+            match self.renew_if_due(events, &mut next_renew, retry) {
+                Err(()) => {
+                    self.stop_within(job, grace);
+                    return RunEnd::LeaseGone;
+                }
+                Ok(Some(answer)) if self.deliver_steering(steering, &answer, events).is_err() => {
+                    self.stop_within(job, grace);
+                    return RunEnd::LeaseGone;
+                }
+                Ok(_) => {}
             }
             if pending.is_some() && last_progress.is_none_or(|p| p.elapsed() >= t.progress_interval) {
                 let text = pending.take().unwrap_or_default();
@@ -975,7 +986,12 @@ impl Worker {
                         return RunEnd::LeaseGone;
                     }
                     Err(e) => self.log(&format!("progress not delivered: {e}")),
-                    Ok(_) => {}
+                    Ok(answer) => {
+                        if self.deliver_steering(steering, &answer, events).is_err() {
+                            self.stop_within(job, grace);
+                            return RunEnd::LeaseGone;
+                        }
+                    }
                 }
             }
             if !eof {
@@ -1008,9 +1024,9 @@ impl Worker {
 
     /// Send a `renew` event when one is due. Err means the hub says the lease is gone;
     /// a failed send only schedules a quicker retry.
-    fn renew_if_due(&self, events: &mut LeaseEvents, next: &mut Instant, retry: Duration) -> Result<(), ()> {
+    fn renew_if_due(&self, events: &mut LeaseEvents, next: &mut Instant, retry: Duration) -> Result<Option<Value>, ()> {
         if Instant::now() < *next {
-            return Ok(());
+            return Ok(None);
         }
         let body = Value::Object(events.next("renew"));
         match send_event(&self.hub, &events.lease_id.clone(), &body, 2) {
@@ -1018,13 +1034,29 @@ impl Worker {
             Err(e) => {
                 self.log(&format!("renew failed: {e}"));
                 *next = Instant::now() + retry;
-                Ok(())
+                Ok(None)
             }
-            Ok(_) => {
+            Ok(answer) => {
                 *next = Instant::now() + self.timings.renew_interval;
-                Ok(())
+                Ok(Some(answer))
             }
         }
+    }
+
+    /// Deliver the steering messages in a renew or progress answer and acknowledge each exactly
+    /// once. Err means the hub says the lease is gone.
+    fn deliver_steering(&self, steering: &mut Steering, answer: &Value, events: &mut LeaseEvents) -> Result<(), ()> {
+        for outcome in steering.take(answer, &crate::util::now_rfc3339()) {
+            let mut body = events.next("steering_ack");
+            body.insert("steering_message_id".into(), json!(outcome.id));
+            body.insert("steering_status".into(), json!(if outcome.delivered { "delivered" } else { "unsupported" }));
+            match send_event(&self.hub, &events.lease_id.clone(), &Value::Object(body), 2) {
+                Err(HubError::LeaseGone(_)) => return Err(()),
+                Err(e) => self.log(&format!("steering acknowledgement not delivered: {e}")),
+                Ok(_) => steering.acknowledged(&outcome.id),
+            }
+        }
+        Ok(())
     }
 
     /// Wait for an evidence job while keeping the lease renewed. `Ok(None)` is a timeout;

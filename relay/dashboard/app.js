@@ -125,8 +125,11 @@ async function taskView(id) {
       read.eligible.map((p) => [p.worker_id, p.adapter, p.reason,
         button("assign", () => api("POST", `/v1/tasks/${id}/assign`, { worker_id: p.worker_id, adapter: p.adapter, digest: read.digest }))]))));
   }
-  if (read.steering) {
-    out.push(section("Steering", table(["Message", "State"], read.steering.map((s) => [s.message, s.state]))));
+  if (read.steering && read.steering.length) {
+    const decide = (s, decision) => button(decision, () =>
+      api("POST", `/v1/tasks/${id}/steering/${s.steering_message_id}/decisions`, { decision }));
+    out.push(section("Steering", table(["Message", "State", ""], read.steering.map((s) => [s.message, s.state,
+      s.state === "awaiting_approval" ? el("span", {}, decide(s, "approve"), decide(s, "reject")) : ""]))));
   }
   const input = el("input", { type: "text", maxlength: "500", "aria-label": "Steering message" });
   if (read.status === "running") {

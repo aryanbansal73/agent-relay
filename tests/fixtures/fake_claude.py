@@ -13,6 +13,8 @@ prompt, which the tests put in the task objective:
 - `escape`: try to read host files, connect to host Unix sockets, and reach
   destinations through the proxy and directly. Results go to
   /work/escape-report.json.
+- `chatter`: print a line every second for `[seconds:N]` (default 8) seconds, then report. A claude
+  `-p` run cannot take mid-run input, so steering must be answered `unsupported`.
 - `hang`: start a detached grandchild that ignores signals, then never finish.
 - `auth`: answer as Claude Code does when the API key is rejected.
 - `[cost:N]` with any scenario: report N as `total_cost_usd`.
@@ -201,6 +203,12 @@ def main():
         return 0
     if scenario == "hang":
         hang(tags)
+        return 0
+    if scenario == "chatter":
+        for index in range(int(tags.get("seconds", "8"))):
+            say(f"Still working ({index})")
+            time.sleep(1)
+        result("Finished chatting.")
         return 0
     say("I'll look at the parser and the failing test.")
     if scenario == "leak":

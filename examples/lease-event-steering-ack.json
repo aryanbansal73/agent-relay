@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "lease_id": "lease_01HZX5A1",
+  "attempt_id": "att_01HZX4S2_2",
+  "seq": 5,
+  "sent_at": "2026-12-19T05:51:12Z",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "type": "steering_ack",
+  "steering_message_id": "sm_01HZX5B7",
+  "steering_status": "delivered"
+}
