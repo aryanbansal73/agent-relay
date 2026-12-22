@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "worker_id": "desktop-b",
+  "sent_at": "2026-12-19T05:41:10Z",
+  "os": "linux",
+  "sandbox": "container",
+  "slots": {"total": 2, "busy": 1},
+  "tools": ["git", "python", "node"],
+  "projects": ["parser-demo"],
+  "adapters": [
+    {"adapter": "codex", "version": "0.0.0-synthetic", "account_alias": "work-codex", "egress": "provider_only", "state": "ready", "quota": {"source": "unknown"}},
+    {"adapter": "claude-code", "version": "0.0.0-synthetic", "account_alias": "personal-claude", "egress": "provider_only", "state": "rate_limited", "quota": {"source": "provider_reported", "resets_at": "2026-12-19T08:00:00Z", "limit_type": "five_hour"}},
+    {"adapter": "ollama", "version": "0.0.0-synthetic", "account_alias": "local", "egress": "none", "state": "ready"}
+  ],
+  "health": {"disk_free_gb": 120.5, "policy_version": "p-2026-12-19-1", "cert_expires_at": "2026-12-20T05:00:00Z"}
+}

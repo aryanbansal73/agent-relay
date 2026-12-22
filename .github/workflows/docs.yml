@@ -1,0 +1,61 @@
+name: docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  schemas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "jsonschema[format]>=4.18"
+      - run: python scripts/validate_examples.py
+
+  mermaid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: scripts/check_mermaid.sh
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor; the sandbox needs them.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # Evidence runs in the supervisor tests use the system python3's pytest inside the sandbox.
+      - run: sudo apt-get update && sudo apt-get install -y python3-pytest
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path worker/Cargo.toml
+
+  prototype:
+    runs-on: ubuntu-latest
+    env:
+      # Fail instead of skipping tests/test_rust_worker.py when the sandbox cannot run.
+      RELAY_REQUIRE_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The phase 2 handoff tests check out the bundled B01 revision d9a1dca.
+          fetch-depth: 0
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # Agents and scoped tests run with the system python3 inside the sandbox.
+      - run: sudo apt-get update && sudo apt-get install -y python3-pytest
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path worker/Cargo.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q

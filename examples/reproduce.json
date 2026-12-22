@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "project": "parser-demo",
+  "objective": "Reproduce the parser failure",
+  "base_commit": "d9a1dca16e2e4333d780bdc7211de103f9af347e",
+  "mode": "assisted",
+  "classification": "restricted",
+  "allowed_adapters": [
+    "codex"
+  ],
+  "account_scope": "personal",
+  "required_tools": [
+    "git",
+    "python"
+  ],
+  "inputs": [
+    "src/parser.py",
+    "tests/test_parser.py"
+  ],
+  "allowed_actions": [
+    "read_inputs",
+    "run_scoped_tests"
+  ],
+  "requires_approval": [
+    "dispatch",
+    "release_filtered_context"
+  ],
+  "limits": {
+    "max_attempts": 2,
+    "wall_seconds": 900,
+    "max_cost_usd": 3
+  },
+  "pipeline": "parser-handoff"
+}

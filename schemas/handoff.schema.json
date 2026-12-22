@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryanbansal73/agent-relay/schemas/handoff.schema.json",
+  "title": "Handoff",
+  "description": "What one agent leaves for the next. Everything an agent writes here is provisional until the owner accepts it. Raw transcripts are never part of a handoff.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "handoff_id", "project", "task_id", "attempt_id", "author", "objective", "base_commit", "created_at", "status", "observations", "next_steps"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "handoff_id": {"type": "string", "pattern": "^ho_[A-Za-z0-9]{8,}$"},
+    "project": {"type": "string"},
+    "task_id": {"type": "string"},
+    "attempt_id": {"type": "string"},
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker_id", "adapter", "account_alias"],
+      "properties": {
+        "worker_id": {"type": "string"},
+        "adapter": {"type": "string"},
+        "model": {"type": "string"},
+        "account_alias": {"type": "string"}
+      }
+    },
+    "objective": {"type": "string", "minLength": 1},
+    "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "created_at": {"type": "string", "format": "date-time"},
+    "expires_at": {"type": "string", "format": "date-time"},
+    "status": {"enum": ["provisional", "accepted", "rejected", "superseded"]},
+    "sensitivity": {"enum": ["standard", "restricted", "local_only"]},
+    "observations": {"type": "array", "items": {"$ref": "#/$defs/claim"}},
+    "decisions": {"type": "array", "items": {"$ref": "#/$defs/claim"}},
+    "open_questions": {"type": "array", "items": {"type": "string"}},
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command", "outcome"],
+        "properties": {
+          "command": {"type": "string"},
+          "outcome": {"enum": ["passed", "failed", "error", "skipped"]},
+          "log_artifact": {"$ref": "#/$defs/digest"}
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "digest"],
+        "properties": {
+          "kind": {"enum": ["patch", "log", "report", "input_sample"]},
+          "digest": {"$ref": "#/$defs/digest"},
+          "bytes": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "next_steps": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "context_budget_tokens": {"type": "integer", "minimum": 0, "description": "Approximate size of this handoff when rendered for the next agent"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "confidence"],
+      "properties": {
+        "text": {"type": "string", "minLength": 1},
+        "confidence": {"enum": ["verified", "likely", "guess"]},
+        "evidence": {"type": "array", "items": {"type": "string"}, "description": "Artifact digests, test commands or file:line references"}
+      }
+    }
+  }
+}

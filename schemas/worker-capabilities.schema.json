@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryanbansal73/agent-relay/schemas/worker-capabilities.schema.json",
+  "title": "Worker capabilities",
+  "description": "Body of POST /v1/workers/heartbeat. The hub trusts the authenticated device identity, never self-asserted grants. Quota fields are reported observations and may be absent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "worker_id", "sent_at", "os", "slots", "adapters"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "worker_id": {"type": "string"},
+    "sent_at": {"type": "string", "format": "date-time"},
+    "os": {"enum": ["linux", "macos", "windows"]},
+    "sandbox": {"enum": ["none", "container", "vm", "os_native"]},
+    "slots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "busy"],
+      "properties": {"total": {"type": "integer", "minimum": 0}, "busy": {"type": "integer", "minimum": 0}}
+    },
+    "tools": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+    "projects": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+    "adapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["adapter", "version", "account_alias", "state"],
+        "properties": {
+          "adapter": {"type": "string"},
+          "version": {"type": "string"},
+          "account_alias": {"type": "string"},
+          "egress": {"enum": ["provider_only", "none", "native_cli"]},
+          "state": {"enum": ["ready", "rate_limited", "auth_failed", "disabled"]},
+          "quota": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source"],
+            "properties": {
+              "source": {"enum": ["provider_reported", "adapter_observed", "unknown"]},
+              "resets_at": {"type": "string", "format": "date-time"},
+              "limit_type": {"type": "string"},
+              "spent_usd_today": {"type": "number", "minimum": 0}
+            }
+          }
+        }
+      }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disk_free_gb": {"type": "number", "minimum": 0},
+        "policy_version": {"type": "string"},
+        "cert_expires_at": {"type": "string", "format": "date-time"}
+      }
+    }
+  }
+}

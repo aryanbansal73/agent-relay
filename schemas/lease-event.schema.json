@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryanbansal73/agent-relay/schemas/lease-event.schema.json",
+  "title": "Lease event",
+  "description": "Body of POST /v1/leases/{id}/events. seq is monotonic per attempt; the hub drops repeats and rejects events from expired attempts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "lease_id", "attempt_id", "seq", "sent_at", "type"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "lease_id": {"type": "string"},
+    "attempt_id": {"type": "string"},
+    "seq": {"type": "integer", "minimum": 0},
+    "sent_at": {"type": "string", "format": "date-time"},
+    "trace_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "type": {"enum": ["renew", "progress", "steering_ack", "result", "failure", "stopped"]},
+    "progress": {"type": "string", "maxLength": 500},
+    "steering_message_id": {"type": "string"},
+    "steering_status": {"enum": ["delivered", "unsupported"]},
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outcome", "handoff_id"],
+      "properties": {
+        "outcome": {"enum": ["patch", "review", "report", "no_change"]},
+        "handoff_id": {"type": "string"},
+        "patch_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category", "retryable"],
+      "properties": {
+        "category": {"enum": ["rate_limited", "auth_failed", "budget_exhausted", "timeout", "sandbox_violation", "adapter_error", "agent_error", "cancelled"]},
+        "retryable": {"type": "boolean"},
+        "resets_at": {"type": "string", "format": "date-time"},
+        "detail": {"type": "string", "maxLength": 1000}
+      }
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source"],
+      "properties": {
+        "source": {"enum": ["provider_reported", "client_estimate", "unknown"]},
+        "input_tokens": {"type": "integer", "minimum": 0},
+        "output_tokens": {"type": "integer", "minimum": 0},
+        "cost_usd": {"type": "number", "minimum": 0}
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"type": {"const": "result"}}}, "then": {"required": ["result", "usage"]}},
+    {"if": {"properties": {"type": {"const": "failure"}}}, "then": {"required": ["failure"]}},
+    {"if": {"properties": {"type": {"const": "steering_ack"}}}, "then": {"required": ["steering_message_id", "steering_status"]}}
+  ]
+}
