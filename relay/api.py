@@ -87,7 +87,8 @@ def worker_token_for(master: str, worker_id: str) -> str:
 def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None,
                max_task_usd=budgets.DEFAULT_MAX_TASK_USD,
                max_project_usd_per_day=budgets.DEFAULT_MAX_PROJECT_USD_PER_DAY,
-               rp_id=None, origin=None, webhook_url=None, webhook_secret=None, github_owner=None, signer=None):
+               rp_id=None, origin=None, webhook_url=None, webhook_secret=None, github_owner=None, signer=None,
+               channels=()):
     """The owner listener app. app.state.hub holds what relay.device_api.create_worker_app needs."""
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
@@ -99,7 +100,8 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     else:
         authority = CA(ca_dir or Path(path).parent / "ca")
     devices = Devices(str(path) + ".devices.sqlite", authority, clock=clock)
-    dash = Dashboard(path, owner_token, store, clock=clock, rp_id=rp_id, origin=origin, webhook_url=webhook_url)
+    dash = Dashboard(path, owner_token, store, clock=clock, rp_id=rp_id, origin=origin, webhook_url=webhook_url,
+                     channels=channels)
     traces = Traces(str(path) + ".traces.sqlite", clock=clock)
     live = Live(path)
     store.on_commit.append(live.changed)

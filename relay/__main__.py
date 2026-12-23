@@ -14,6 +14,7 @@ import uvicorn
 
 from . import budgets, operator_cli, pipelines
 from .api import SLUG, create_app, worker_token_for
+from .approvals import notifiers_from
 from .triggers import ensure_secret
 from .worker import run_once
 
@@ -141,6 +142,12 @@ def main():
     serve_parser.add_argument("--webhook-url", help="URL that receives pointer-only approval notifications")
     serve_parser.add_argument("--signer", type=Path, metavar="SOCKET",
                               help="use the certificate signer on this Unix socket instead of opening ca/ (relay signer)")
+    serve_parser.add_argument("--ntfy-url", metavar="https://SERVER/TOPIC",
+                              help="send approval pushes through ntfy (use a long random topic)")
+    serve_parser.add_argument("--ntfy-token-file", type=Path, help="file holding an ntfy access token")
+    serve_parser.add_argument("--telegram-token-file", type=Path, help="file holding a Telegram bot token")
+    serve_parser.add_argument("--telegram-chat-id", help="Telegram chat that receives approval pointers")
+    serve_parser.add_argument("--slack-webhook-file", type=Path, help="file holding a Slack incoming webhook URL")
     dashboard = commands.add_parser("dashboard", help="print a one-time dashboard login URL")
     dashboard.add_argument("--origin", help="origin to print in the URL (default http://127.0.0.1:PORT)")
     commands.add_parser("pair").add_argument("worker_id")
@@ -205,6 +212,10 @@ def main():
                          webhook_url=args.webhook_url, github_owner=args.github_owner,
                          webhook_secret=ensure_secret(state / "github-webhook-secret"),
                          max_task_usd=args.max_task_usd, max_project_usd_per_day=args.max_project_usd_per_day,
+                         channels=notifiers_from(ntfy_url=args.ntfy_url, ntfy_token_file=args.ntfy_token_file,
+                                                 telegram_token_file=args.telegram_token_file,
+                                                 telegram_chat_id=args.telegram_chat_id,
+                                                 slack_webhook_file=args.slack_webhook_file),
                          signer=args.signer)
         serve(args, app)
         return

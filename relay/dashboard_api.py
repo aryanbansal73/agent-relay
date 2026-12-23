@@ -12,7 +12,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .approvals import Approvals, SlackNotifier, TelegramNotifier, WebhookNotifier
+from .approvals import Approvals, WebhookNotifier
 from .passkeys import PasskeyError, Passkeys
 from .phones import PREFIX as PHONE_PREFIX, Phones, refuse_for_phone
 from .push import PushNotifier
@@ -47,7 +47,8 @@ class ApprovalDecision(BaseModel):
 
 
 class Dashboard:
-    def __init__(self, hub_path, owner_token, store, *, clock=None, rp_id=None, origin=None, webhook_url=None):
+    def __init__(self, hub_path, owner_token, store, *, clock=None, rp_id=None, origin=None, webhook_url=None,
+                 channels=()):
         self.owner_token, self.origin, self.store = owner_token, origin, store
         self.hub_path = str(hub_path)
         self.db = Db(dashboard_db_path(hub_path))
@@ -56,10 +57,9 @@ class Dashboard:
         self.phones = Phones(self.db, clock)
         self.resolve = socket.getaddrinfo  # replaced in tests
         self.push = PushNotifier(self.phones, resolve=lambda *a, **k: self.resolve(*a, **k))
-        notifiers = [self.push] + ([WebhookNotifier(webhook_url)] if webhook_url else [])
+        notifiers = [self.push] + ([WebhookNotifier(webhook_url)] if webhook_url else []) + list(channels)
         self.approvals = Approvals(self.db, store, self.passkeys, clock=clock, notifiers=notifiers,
                                    base_url=origin, task_ids=self._waiting_ids, review_ids=self._review_ids)
-        self.telegram, self.slack = TelegramNotifier(), SlackNotifier()  # delivery-only stubs, not wired in
         self.owner = [Depends(self.owner_auth)]
         self._reader = sqlite3.connect(f"file:{self.hub_path}?mode=ro", uri=True, check_same_thread=False)
         self._reader.row_factory = sqlite3.Row
