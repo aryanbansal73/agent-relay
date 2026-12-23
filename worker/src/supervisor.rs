@@ -112,7 +112,8 @@ impl StateStore {
         if entry.until <= util::now_unix() {
             return None;
         }
-        if entry.state == "auth_failed" && entry.credential_mtime.is_some() && entry.credential_mtime != cfg.credential_mtime() {
+        // A changed credential file (including one created after a run found it missing) clears an auth failure.
+        if entry.state == "auth_failed" && entry.credential_mtime != cfg.credential_mtime() {
             return None;
         }
         Some(entry)
@@ -278,6 +279,11 @@ impl Worker {
     pub fn adapter_state(&self, cfg: &AdapterConfig) -> (String, Option<Value>) {
         if self.probes.get(&cfg.adapter).and_then(|p| p.disabled.as_ref()).is_some() {
             return ("disabled".into(), None);
+        }
+        // A configured credential file that does not exist yet: nothing could run, so do not
+        // offer the adapter (it becomes ready as soon as the file appears).
+        if cfg.credential.as_ref().is_some_and(|c| !c.file.exists()) {
+            return ("auth_failed".into(), None);
         }
         match self.state.active(cfg) {
             Some(e) if e.state == "rate_limited" => {
