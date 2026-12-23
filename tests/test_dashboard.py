@@ -327,7 +327,7 @@ def test_approval_request_created_with_pointer_only_notification(hub):
             break
         time.sleep(0.05)
     message = sent[0]
-    assert set(message) == {"type", "request_id", "title", "project", "assignment", "max_cost_usd", "url"}
+    assert set(message) == {"type", "request_id", "task_id", "title", "project", "assignment", "max_cost_usd", "url"}
     assert message["url"].endswith("/dashboard/approve/" + request["request_id"])
     blob = json.dumps(message)
     assert task["digest"] not in blob and "src/parser.py" not in blob and TASK["base_commit"] not in blob

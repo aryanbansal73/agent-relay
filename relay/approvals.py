@@ -55,12 +55,14 @@ class SlackNotifier:
 
 
 class Approvals:
-    def __init__(self, db, store, passkeys, *, clock=None, notifiers=(), base_url=None, task_ids=None):
+    def __init__(self, db, store, passkeys, *, clock=None, notifiers=(), base_url=None, task_ids=None,
+                 review_ids=None):
         self.db, self.store, self.passkeys = db, store, passkeys
         self._now = clock or time
         self.notifiers = list(notifiers)  # the dashboard channel is the request list itself
         self.base_url = base_url
         self._task_ids = task_ids  # callable returning task IDs waiting for approval
+        self._review_ids = review_ids  # callable returning task IDs in review
         self._stop = Event()
         self._thread = None
         self.sent = []
@@ -106,7 +108,27 @@ class Approvals:
                 created.append((request_id, read))
         for request_id, read in created:
             self._notify(request_id, read)
+        self._sync_reviews()
         return [request_id for request_id, _ in created]
+
+    def _sync_reviews(self):
+        """One pointer per task that reaches review. Tasks already in review at start-up are not announced."""
+        if self._review_ids is None:
+            return
+        ids = self._review_ids()
+        with self.db.tx() as c:
+            seeding = c.execute("SELECT 1 FROM sqlite_master WHERE name = 'review_notices'").fetchone() is None
+            c.execute("CREATE TABLE IF NOT EXISTS review_notices (task_id TEXT PRIMARY KEY)")
+            fresh = [t for t in ids if c.execute("SELECT 1 FROM review_notices WHERE task_id = ?", (t,)).fetchone() is None]
+            c.executemany("INSERT INTO review_notices VALUES (?)", [(t,) for t in fresh])
+        if seeding:
+            return
+        for task_id in fresh:
+            message = {"type": "review", "task_id": task_id, "url": f"{self.base_url or ''}/dashboard/#/task/{task_id}"}
+            self.sent.append(message)
+            for notifier in self.notifiers:
+                if notifier.name == "push":
+                    Thread(target=self._send, args=(notifier, message), daemon=True).start()
 
     def renew(self, task_id):
         """A fresh request for the digest a task waits on (the owner asks, so an expired one is replaced)."""
@@ -123,7 +145,7 @@ class Approvals:
                 "expires_at": now + REQUEST_SECONDS}
 
     def _notify(self, request_id, read):
-        message = {"type": "approval_request", "request_id": request_id, **summary(read),
+        message = {"type": "approval_request", "request_id": request_id, "task_id": read["task_id"], **summary(read),
                    "url": f"{self.base_url or ''}/dashboard/approve/{request_id}"}
         self.sent.append(message)
         for notifier in self.notifiers:

@@ -54,6 +54,10 @@ class Phones:
                 phone_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
                 created REAL NOT NULL, last_seen REAL);
         """)
+        with self.db.tx() as c:
+            columns = {r[1] for r in c.execute("PRAGMA table_info(phones)")}
+            if "push_endpoint" not in columns:
+                c.execute("ALTER TABLE phones ADD COLUMN push_endpoint TEXT")
 
     def issue_code(self):
         now = self._now()
@@ -71,7 +75,8 @@ class Phones:
                 return None
             c.execute("UPDATE phone_codes SET used = 1 WHERE code_hash = ?", (_hash(code),))
             phone_id, token = secrets.token_hex(8), PREFIX + secrets.token_urlsafe(32)
-            c.execute("INSERT INTO phones VALUES (?, ?, ?, ?, ?)", (phone_id, _hash(token), name, now, now))
+            c.execute("INSERT INTO phones (phone_id, token_hash, name, created, last_seen) VALUES (?, ?, ?, ?, ?)",
+                      (phone_id, _hash(token), name, now, now))
         return phone_id, token
 
     def lookup(self, token):
@@ -86,8 +91,18 @@ class Phones:
 
     def listing(self):
         with self.db.tx() as c:
-            rows = c.execute("SELECT phone_id, name, created, last_seen FROM phones ORDER BY created").fetchall()
-        return [dict(r) for r in rows]
+            rows = c.execute("SELECT phone_id, name, created, last_seen, push_endpoint IS NOT NULL AS push "
+                             "FROM phones ORDER BY created").fetchall()
+        return [dict(r, push=bool(r["push"])) for r in rows]
+
+    def set_push(self, phone_id, endpoint):
+        with self.db.tx() as c:
+            c.execute("UPDATE phones SET push_endpoint = ? WHERE phone_id = ?", (endpoint, phone_id))
+
+    def push_endpoints(self):
+        with self.db.tx() as c:
+            rows = c.execute("SELECT phone_id, push_endpoint FROM phones WHERE push_endpoint IS NOT NULL").fetchall()
+        return [(r["phone_id"], r["push_endpoint"]) for r in rows]
 
     def revoke(self, phone_id):
         with self.db.tx() as c:

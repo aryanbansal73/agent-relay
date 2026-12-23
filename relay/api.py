@@ -21,6 +21,9 @@ from .ca import CA
 from .device_api import HubContext, install_devices, refuse_device_ids_locally
 from .devices import Devices
 from . import budgets, modes
+from .live import Live, install_live
+from .push import install_push
+from .signer import RemoteCA
 from .phones import install_feed, install_phones
 from .routing_api import install_fleet, install_routing
 from .operator_api import install_operator
@@ -84,16 +87,23 @@ def worker_token_for(master: str, worker_id: str) -> str:
 def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=None, worker_url=None,
                max_task_usd=budgets.DEFAULT_MAX_TASK_USD,
                max_project_usd_per_day=budgets.DEFAULT_MAX_PROJECT_USD_PER_DAY,
-               rp_id=None, origin=None, webhook_url=None, webhook_secret=None, github_owner=None):
+               rp_id=None, origin=None, webhook_url=None, webhook_secret=None, github_owner=None, signer=None):
     """The owner listener app. app.state.hub holds what relay.device_api.create_worker_app needs."""
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
     max_task_usd = budgets.check_amount(max_task_usd, "max_task_usd")
     store = Store(path, clock=clock, routed=True,
                   max_project_usd_per_day=budgets.check_amount(max_project_usd_per_day, "max_project_usd_per_day"))
-    devices = Devices(str(path) + ".devices.sqlite", CA(ca_dir or Path(path).parent / "ca"), clock=clock)
+    if signer:  # the CA key stays in the signer process (relay.signer)
+        authority = RemoteCA(signer, Path(path).parent / "tls", clock=clock)
+    else:
+        authority = CA(ca_dir or Path(path).parent / "ca")
+    devices = Devices(str(path) + ".devices.sqlite", authority, clock=clock)
     dash = Dashboard(path, owner_token, store, clock=clock, rp_id=rp_id, origin=origin, webhook_url=webhook_url)
     traces = Traces(str(path) + ".traces.sqlite", clock=clock)
+    live = Live(path)
+    store.on_commit.append(live.changed)
+
     def trigger_submit(key, task):
         # Trigger-created tasks obey the same per-task budget cap as owner submissions.
         problem = budgets.task_cap_problem(task, max_task_usd)
@@ -117,6 +127,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
         try:
             yield
         finally:
+            live.close()
             triggers.close()
             traces.close()
             dash.close()
@@ -162,10 +173,13 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     install_fleet(app, store, owner)
     install_phones(app, dash, owner)
     install_feed(app, dash, store, owner)
+    install_live(app, live, owner)
+    install_push(app, dash, owner, resolve=lambda *a, **k: dash.resolve(*a, **k))
     install_steering(app, store, owner)
     pipelines.install_pipelines(app, store, owner)
     dash.install(app)
     app.state.dashboard = dash
+    app.state.live = live
     install_traces(app, store, traces, owner)
     install_triggers(app, triggers, owner, secret=webhook_secret, github_owner=github_owner)
     app.state.triggers = triggers

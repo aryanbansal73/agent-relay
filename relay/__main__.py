@@ -105,7 +105,8 @@ def serve(args, app):
     logging.getLogger("uvicorn.access").addFilter(_RedactIds())
 
     async def run():
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, proxy_headers=False))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, proxy_headers=False,
+                                                   timeout_graceful_shutdown=5))
         gateway = None
         if args.worker_listen:
             context = server_context(ca, hosts)
@@ -138,6 +139,8 @@ def main():
     serve_parser.add_argument("--rp-id", help="WebAuthn relying party ID (the hub's hostname) for passkeys")
     serve_parser.add_argument("--origin", help="WebAuthn origin, e.g. https://relay.example.com")
     serve_parser.add_argument("--webhook-url", help="URL that receives pointer-only approval notifications")
+    serve_parser.add_argument("--signer", type=Path, metavar="SOCKET",
+                              help="use the certificate signer on this Unix socket instead of opening ca/ (relay signer)")
     dashboard = commands.add_parser("dashboard", help="print a one-time dashboard login URL")
     dashboard.add_argument("--origin", help="origin to print in the URL (default http://127.0.0.1:PORT)")
     commands.add_parser("pair").add_argument("worker_id")
@@ -180,6 +183,10 @@ def main():
         decision.add_argument("task_id")
         decision.add_argument("digest")
     commands.add_parser("doctor", help="check this machine: hub state, hub reachable, agent CLIs installed")
+    signer_parser = commands.add_parser("signer", help="run the hub CA in its own process on a Unix socket")
+    signer_parser.add_argument("--socket", type=Path, help="socket path (default STATE/signer.sock)")
+    signer_parser.add_argument("--group-access", action="store_true",
+                               help="make the socket group-writable, for a hub running as another user in the same group")
     operator_cli.add_commands(commands)
     pipelines.add_commands(commands)
     args = parser.parse_args()
@@ -197,7 +204,8 @@ def main():
                          (state / "worker").read_text(), rp_id=args.rp_id, origin=args.origin,
                          webhook_url=args.webhook_url, github_owner=args.github_owner,
                          webhook_secret=ensure_secret(state / "github-webhook-secret"),
-                         max_task_usd=args.max_task_usd, max_project_usd_per_day=args.max_project_usd_per_day)
+                         max_task_usd=args.max_task_usd, max_project_usd_per_day=args.max_project_usd_per_day,
+                         signer=args.signer)
         serve(args, app)
         return
 
@@ -213,6 +221,11 @@ def main():
         return
     if args.command == "doctor":
         sys.exit(doctor(state, args.port))
+    if args.command == "signer":
+        from . import signer
+        os.umask(0o077)
+        signer.run(state, args.socket, group_access=args.group_access)
+        return
     if args.command == "worker-token":
         # Local only: derived from the hub's worker secret, bound to one worker id.
         if not re.fullmatch(SLUG, args.worker_id):
