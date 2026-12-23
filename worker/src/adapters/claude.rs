@@ -5,12 +5,26 @@ use crate::config::AdapterConfig;
 use serde_json::Value;
 
 pub const ALLOWED_TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash(python3 -m pytest *)";
+/// Credential variable for a Claude subscription token from `claude setup-token`.
+pub const OAUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// True when the adapter signs in with a subscription token rather than an API key.
+pub fn uses_oauth(cfg: &AdapterConfig) -> bool {
+    cfg.credential.as_ref().is_some_and(|c| c.env == OAUTH_ENV)
+}
 
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     let binary = cfg.binary.clone().unwrap_or_default();
-    let mut argv = vec![
-        binary.to_string_lossy().into_owned(),
-        "--bare".into(),
+    let mut argv = vec![binary.to_string_lossy().into_owned()];
+    if uses_oauth(cfg) {
+        // `--bare` reads only ANTHROPIC_API_KEY. With a subscription token, run the normal mode
+        // but load no user/project settings, MCP servers or skills, and save no session.
+        argv.extend(["--setting-sources".into(), "".into(), "--strict-mcp-config".into(),
+                     "--disable-slash-commands".into(), "--no-session-persistence".into()]);
+    } else {
+        argv.push("--bare".into());
+    }
+    argv.extend([
         "-p".into(),
         ctx.prompt.to_string(),
         "--output-format".into(),
@@ -22,7 +36,7 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
         ALLOWED_TOOLS.into(),
         "--max-budget-usd".into(),
         format!("{}", ctx.max_cost_usd),
-    ];
+    ]);
     if let Some(effort) = ctx.effort {
         argv.extend(["--effort".into(), effort.into()]);
     }
@@ -284,6 +298,17 @@ mod tests {
         }
         assert_eq!(inv.destinations[0].to_string(), "api.anthropic.com:443");
         assert!(inv.ro_binds.iter().any(|(h, _)| h.to_str() == Some("/usr/local/lib/node_modules")));
+    }
+
+    #[test]
+    fn a_subscription_token_runs_without_bare_and_without_local_settings() {
+        let mut cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
+        cfg.credential = Some(crate::config::Credential { env: OAUTH_ENV.into(), file: "/etc/relay/claude.token".into() });
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((OAUTH_ENV.into(), "t".into())), memory_hub: None, effort: None, model: None };
+        let inv = crate::adapters::invocation(&cfg, &ctx);
+        assert!(!inv.argv.iter().any(|a| a == "--bare"));
+        assert_eq!(&inv.argv[1..7], ["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "-p"]);
+        assert!(inv.env.iter().any(|(n, _)| n == OAUTH_ENV));
     }
 
     #[test]
