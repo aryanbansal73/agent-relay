@@ -6,6 +6,7 @@ Notifications carry a pointer (title, project, assignment, spend cap and a link)
 """
 import logging
 import secrets
+from pathlib import Path
 from threading import Event, Thread
 from time import time
 
@@ -38,20 +39,99 @@ class WebhookNotifier:
             client.post(self.url, json=message).raise_for_status()
 
 
-class TelegramNotifier:
-    """Delivery-only stub: v1 does not send anything to Telegram."""
-    name = "telegram"
+def _text(message):
+    """One short plain-text line set for chat channels: still only the pointer fields."""
+    parts = [message.get("title") or "A task needs approval"]
+    detail = [f"project {message['project']}"] if message.get("project") else []
+    if message.get("assignment"):
+        detail.append(message["assignment"])
+    if message.get("max_cost_usd") is not None:
+        detail.append(f"cap ${message['max_cost_usd']}")
+    if detail:
+        parts.append(" · ".join(detail))
+    if message.get("url", "").startswith("https://"):
+        parts.append(f"Review and approve: {message['url']}")
+    else:
+        parts.append("Open the dashboard to review it.")
+    return "\n".join(parts)
+
+
+def _secret(path):
+    """Read a token from a file the owner made, so it never appears in argv or shell history."""
+    value = Path(path).read_text().strip()
+    if not value:
+        raise ValueError(f"{path} is empty")
+    return value
+
+
+class NtfyNotifier:
+    """Push through ntfy (ntfy.sh or self-hosted): an instant phone notification with a tap-to-open link.
+
+    The topic name is the only secret on ntfy.sh, so use a long random one, or a self-hosted server
+    with an access token. The message is the pointer text; tapping it opens the approval page,
+    which still asks for a passkey.
+    """
+    name = "ntfy"
+
+    def __init__(self, url, token=None):
+        if not url.startswith("https://"):
+            raise ValueError("ntfy URL must be https://SERVER/TOPIC")
+        self.url, self.token = url, token
 
     def send(self, message):
-        log.info("telegram notifier is a stub; not sent")
+        headers = {"Title": "Agent Relay: approval needed", "Tags": "robot", "Priority": "high"}
+        if message.get("url", "").startswith("https://"):
+            headers["Click"] = message["url"]
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        with httpx.Client(trust_env=False, timeout=5, follow_redirects=False) as client:
+            client.post(self.url, content=_text(message).encode(), headers=headers).raise_for_status()
+
+
+class TelegramNotifier:
+    """Send the pointer text to one chat through a bot. Delivery only: replies are never read."""
+    name = "telegram"
+    API = "https://api.telegram.org"
+
+    def __init__(self, token, chat_id):
+        if not str(chat_id).lstrip("-").isdigit():
+            raise ValueError("Telegram chat ID must be a number")
+        self.token, self.chat_id = token, str(chat_id)
+
+    def send(self, message):
+        with httpx.Client(trust_env=False, timeout=5, follow_redirects=False) as client:
+            client.post(f"{self.API}/bot{self.token}/sendMessage", json={
+                "chat_id": self.chat_id, "text": _text(message), "disable_web_page_preview": True,
+            }).raise_for_status()
 
 
 class SlackNotifier:
-    """Delivery-only stub: v1 does not send anything to Slack."""
+    """Post the pointer text to a Slack incoming webhook. Delivery only: nothing is read back."""
     name = "slack"
 
+    def __init__(self, webhook_url):
+        if not webhook_url.startswith("https://hooks.slack.com/"):
+            raise ValueError("Slack webhook URL must start with https://hooks.slack.com/")
+        self.url = webhook_url
+
     def send(self, message):
-        log.info("slack notifier is a stub; not sent")
+        with httpx.Client(trust_env=False, timeout=5, follow_redirects=False) as client:
+            client.post(self.url, json={"text": _text(message)}).raise_for_status()
+
+
+def notifiers_from(*, ntfy_url=None, ntfy_token_file=None, telegram_token_file=None, telegram_chat_id=None,
+                   slack_webhook_file=None):
+    """Build the configured chat and push channels. Secrets come from files, never arguments."""
+    channels = []
+    if ntfy_url:
+        channels.append(NtfyNotifier(ntfy_url, _secret(ntfy_token_file) if ntfy_token_file else None))
+    if telegram_token_file or telegram_chat_id:
+        if not (telegram_token_file and telegram_chat_id):
+            raise ValueError("Telegram needs both --telegram-token-file and --telegram-chat-id")
+        channels.append(TelegramNotifier(_secret(telegram_token_file), telegram_chat_id))
+    if slack_webhook_file:
+        channels.append(SlackNotifier(_secret(slack_webhook_file)))
+    return channels
 
 
 class Approvals:
