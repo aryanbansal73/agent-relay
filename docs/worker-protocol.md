@@ -189,8 +189,18 @@ Init forwards SIGINT and SIGTERM to the program's process group, reaps orphans, 
 
 `sandbox::probe()` returns an error if any of this cannot be set up. The supervisor then reports `sandbox: none` and the hub dispatches nothing to it.
 
+### macOS sandbox
+
+On macOS the same contract is implemented with Seatbelt (`/usr/bin/sandbox-exec`, `worker/src/sandbox/macos.rs`). The heartbeat says `"os": "macos", "sandbox": "os_native"`, and the hub's routing reason shows it as "macOS Seatbelt".
+
+- There is no mount namespace, so `/work`, `/job`, `/home/agent`, `/tmp` and each read-only bind's inside path are rewritten to the job's host directories in argv, environment, working directory and the job's `job.json` and `prompt.md`. The agent and the model therefore see real host paths of the job directories.
+- The profile denies by default. Reads: system paths (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/private/etc`, dyld and timezone data), Homebrew and `/usr/local`, the job directories and the read-only binds. Writes: the job's work, home and temporary directories and `/dev/null`. Nothing else in your home folder (`~/.ssh`, `~/.aws`, Keychains, Desktop) can be read. File metadata (names, sizes) is readable everywhere so runtimes can stat parent directories.
+- Network: with `Egress::None`, no outbound connections. With `Egress::Allow`, outbound TCP only to a per-job port on 127.0.0.1 that fronts the same allowlisting proxy; `HTTP(S)_PROXY` point there. Binding and accepting on loopback is allowed, so test runners work; connecting to other local services is not.
+- Limits: rlimits for file size, CPU and open files (not `RLIMIT_NPROC`, which macOS counts per user); a new process group; a tracker that records the job's descendants every 100 ms; and a reaper (`relay-worker __sandbox-init <pid>`, outside the sandbox) that kills the group and every recorded descendant when the supervisor drops the job or dies.
+
 ## Limitations
 
 - The provider credential is in the agent's environment, so a compromised agent can read it. The sandbox only lets it reach the provider's endpoint, and the supervisor redacts it from everything it reports.
 - No seccomp filter yet. Kernel attack surface is the usual user-namespace surface.
+- macOS is weaker than Linux: the agent runs as the worker's own user (no user namespace); there is no PID namespace, so a process that detaches and loses its parent within one 100 ms sample can outlive the job; file metadata is visible everywhere; the prompt contains the job's host paths; and `sandbox-exec` is deprecated by Apple, although it still ships and other agent CLIs use it. Run the macOS worker under a dedicated macOS user for stronger separation, or use a Linux worker for untrusted repositories.
 - Linux only. macOS and Windows workers report `sandbox: none` and receive no work.

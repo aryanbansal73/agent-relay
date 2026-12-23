@@ -19,7 +19,7 @@ Priority is value to the owner divided by effort and risk.
 | 5 | Provider credential broker | The agent gets a short-lived proxy token, never the real API key | Medium (Rust worker) | Planned |
 | 6 | One storage layer, then a Postgres option | One transaction across tasks, devices and memory, real backups, many workers at once | Large | Planned |
 | 7 | OpenTelemetry export | Traces and cost per agent and effort level in Grafana or similar; data for smarter routing | Medium | Planned |
-| 8 | macOS sandbox (one VM per job) | Lets a Mac run code tasks safely; today Mac workers get no code work | Large | Planned |
+| 8 | macOS sandbox | Lets a Mac run code tasks | Large | Seatbelt backend done; VM per job later |
 | 9 | Hosted hub on an always-on box over Tailscale | Keeps running when the laptop sleeps | Small (docs, service files) | Done (`relay service`) |
 
 ## 1. Live updates stream
@@ -87,5 +87,8 @@ On an always-on Mac mini or Linux box on your tailnet, this is the whole deploym
 - **Storage (6):** first fold the six SQLite files behind one storage interface with
   migrations, then add a Postgres back end behind the same interface. Memory search moves from
   FTS5 to Postgres full-text plus pgvector.
-- **macOS sandbox (8):** Apple's Virtualization framework with a small Linux VM per job, reusing
-  the Linux sandbox inside it.
+- **macOS sandbox (8):** done first as a native Seatbelt backend (`worker/src/sandbox/macos.rs`,
+  see "macOS sandbox" in the worker protocol): no access to your home folder, network only through
+  the allowlisting proxy, a reaper that kills the job if the worker dies. It runs as your own user
+  with no PID namespace, so it is weaker than Linux. The stronger option, a small Linux VM per job
+  with Apple's Virtualization framework reusing the Linux sandbox inside, stays on the roadmap.
