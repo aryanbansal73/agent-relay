@@ -5,6 +5,7 @@
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 
 from fastapi import Depends, HTTPException, Request
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .approvals import Approvals, SlackNotifier, TelegramNotifier, WebhookNotifier
 from .passkeys import PasskeyError, Passkeys
 from .phones import PREFIX as PHONE_PREFIX, Phones, refuse_for_phone
+from .push import PushNotifier
 from .sessions import COOKIE, SESSION_SECONDS, Db, Sessions, dashboard_db_path
 
 STATIC = Path(__file__).resolve().parent / "dashboard"
@@ -52,9 +54,11 @@ class Dashboard:
         self.sessions = Sessions(self.db, clock)
         self.passkeys = Passkeys(self.db, rp_id, origin, clock)
         self.phones = Phones(self.db, clock)
-        notifiers = [WebhookNotifier(webhook_url)] if webhook_url else []
+        self.resolve = socket.getaddrinfo  # replaced in tests
+        self.push = PushNotifier(self.phones, resolve=lambda *a, **k: self.resolve(*a, **k))
+        notifiers = [self.push] + ([WebhookNotifier(webhook_url)] if webhook_url else [])
         self.approvals = Approvals(self.db, store, self.passkeys, clock=clock, notifiers=notifiers,
-                                   base_url=origin, task_ids=self._waiting_ids)
+                                   base_url=origin, task_ids=self._waiting_ids, review_ids=self._review_ids)
         self.telegram, self.slack = TelegramNotifier(), SlackNotifier()  # delivery-only stubs, not wired in
         self.owner = [Depends(self.owner_auth)]
         self._reader = sqlite3.connect(f"file:{self.hub_path}?mode=ro", uri=True, check_same_thread=False)
@@ -79,6 +83,9 @@ class Dashboard:
     def _waiting_ids(self):
         return self._ids("WHERE status = 'awaiting_approval'", 500)
 
+    def _review_ids(self):
+        return self._ids("WHERE status = 'review'", 500)
+
     # Authentication
 
     def _origins(self, request):
@@ -90,10 +97,11 @@ class Dashboard:
         supplied = request.headers.get("authorization")
         if supplied is not None and supplied.startswith(f"Bearer {PHONE_PREFIX}"):
             # The Android app (relay.phones). It never sends Origin; a browser that does is refused.
-            if "origin" in request.headers or self.phones.lookup(supplied[len("Bearer "):]) is None:
+            phone_id = None if "origin" in request.headers else self.phones.lookup(supplied[len("Bearer "):])
+            if phone_id is None:
                 raise HTTPException(403, "Phone not paired or revoked: pair it again from Settings")
             refuse_for_phone(request)
-            request.state.auth = "phone"
+            request.state.auth, request.state.phone_id = "phone", phone_id
             return
         if supplied is not None:
             if "origin" in request.headers or not secrets.compare_digest(

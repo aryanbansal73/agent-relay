@@ -126,6 +126,18 @@ Put the hub and your workers on one private network, such as a tailnet, and expo
 
 A sample tailnet policy is in the [pairing protocol](pairing-protocol.md).
 
+**Keep the CA key out of the hub (recommended once other machines join).** Run the certificate
+signer as its own process, ideally as a different OS user, and point the hub at its socket:
+
+```sh
+python -m relay --state .relay signer            # owns .relay/ca/, listens on .relay/signer.sock
+python -m relay --state .relay serve --signer .relay/signer.sock --worker-listen 100.64.0.5:8766
+```
+
+The hub then keeps only its TLS server identity (in `.relay/tls/`) and asks the signer for every
+certificate. The signer logs each one to `.relay/signer.log` and caps issuance at 60 device
+certificates an hour. See the [backend roadmap](backend-roadmap.md#3-certificate-signer).
+
 ## 8. Approve from your phone
 
 Serve the hub over HTTPS on a name your phone can reach (for example with `tailscale serve`), and start it with that name:
@@ -135,6 +147,11 @@ python -m relay serve --rp-id relay.your-tailnet.ts.net --origin https://relay.y
 ```
 
 On **Settings**, click **Register a passkey**. When a restricted task needs approval, the hub posts a pointer-only message to the webhook. The link opens the approval page, which asks for your passkey. See [dashboard and phone approvals](dashboard.md).
+
+The dashboard updates live over `GET /v1/stream`. A paired phone can also register a
+UnifiedPush endpoint (from ntfy or another distributor) with `PUT /v1/mobile/push`, and the hub
+then pushes a pointer the moment a task needs approval or reaches review. See the
+[backend roadmap](backend-roadmap.md#2-instant-phone-push).
 
 ## 9. Day to day
 

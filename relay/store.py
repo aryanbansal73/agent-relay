@@ -135,6 +135,7 @@ class Store:
         self.traces = None  # relay.traces.Traces, attached by install_traces
         self.max_project_usd_per_day = max_project_usd_per_day
         self._lock = Lock()
+        self.on_commit = []  # callables run after each transaction commits (relay.live)
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -169,6 +170,8 @@ class Store:
         with self._lock, self._db as db:
             db.execute("BEGIN IMMEDIATE")
             yield db
+        for listener in self.on_commit:
+            listener()
 
     def _read(self, db, task_id):
         row = db.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()

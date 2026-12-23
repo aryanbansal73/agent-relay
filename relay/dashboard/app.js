@@ -865,7 +865,31 @@ document.addEventListener("click", (e) => {
   const summary = e.target.closest && e.target.closest("summary");
   if (summary && summary.parentElement) summary.parentElement.dataset.user = "1";
 });
-setInterval(() => { if (["tasks", "task", "machines", "agents"].includes(route().name) && idle()) render(); }, 5000);
+// Live updates (relay.live): task pages re-render when the hub says a task changed. While the
+// stream is down they fall back to polling; machines and agents always poll for heartbeats.
+let live = false, liveTimer = 0;
+function liveRender(taskId) {
+  const { name, arg } = route();
+  if (!(name === "tasks" || (name === "task" && arg === taskId))) return;
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => { if (idle()) render(); }, 150);
+}
+function connectLive() {
+  if (typeof EventSource === "undefined") return;
+  const source = new EventSource("/v1/stream");
+  source.addEventListener("hello", () => { live = true; });
+  source.addEventListener("task", (e) => {
+    let data = null;
+    try { data = JSON.parse(e.data); } catch { return; }
+    if (data && typeof data.task_id === "string") liveRender(data.task_id);
+  });
+  source.addEventListener("error", () => { live = false; });  // EventSource retries by itself
+}
+setInterval(() => {
+  const name = route().name;
+  const polled = live ? ["machines", "agents"] : ["tasks", "task", "machines", "agents"];
+  if (polled.includes(name) && idle()) render();
+}, 5000);
 let pendingG = 0;
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && overlay.childElementCount) { closeOverlay(); return; }
@@ -898,6 +922,7 @@ async function start() {
     return;
   }
   window.addEventListener("hashchange", () => { closeOverlay(); render(); });
+  connectLive();
   render();
 }
 start();
