@@ -18,9 +18,10 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     let mut argv = vec![binary.to_string_lossy().into_owned()];
     if uses_oauth(cfg) {
         // `--bare` reads only ANTHROPIC_API_KEY. With a subscription token, run the normal mode
-        // but load no user/project settings, MCP servers or skills, and save no session.
-        argv.extend(["--setting-sources".into(), "".into(), "--strict-mcp-config".into(),
-                     "--disable-slash-commands".into(), "--no-session-persistence".into()]);
+        // with nothing from the checkout or the home folder: no CLAUDE.md, skills, plugins,
+        // hooks or MCP servers, no settings files, only built-in tools, and no saved session.
+        argv.extend(["--safe-mode".into(), "--strict-mcp-config".into(), "--setting-sources".into(), "".into(),
+                     "--tools".into(), "Read,Edit,Write,Glob,Grep,Bash".into(), "--no-session-persistence".into()]);
     } else {
         argv.push("--bare".into());
     }
@@ -307,7 +308,8 @@ mod tests {
         let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((OAUTH_ENV.into(), "t".into())), memory_hub: None, effort: None, model: None };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert!(!inv.argv.iter().any(|a| a == "--bare"));
-        assert_eq!(&inv.argv[1..7], ["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "-p"]);
+        assert_eq!(&inv.argv[1..9], ["--safe-mode", "--strict-mcp-config", "--setting-sources", "", "--tools",
+                                     "Read,Edit,Write,Glob,Grep,Bash", "--no-session-persistence", "-p"]);
         assert!(inv.env.iter().any(|(n, _)| n == OAUTH_ENV));
     }
 
