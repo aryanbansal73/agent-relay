@@ -127,6 +127,8 @@ Rank eligible pairs by the position of the adapter in `allowed_adapters`, then p
 
 Command: `<binary> --bare -p <prompt> --output-format stream-json --verbose --permission-mode dontAsk --allowedTools Read,Edit,Write,Glob,Grep,Bash(python3 -m pytest *) --max-budget-usd <max_cost_usd>`, with `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_TMPDIR=/tmp`.
 
+**Signing in with a Claude subscription instead of an API key.** Run `claude setup-token` once on the worker machine, save the token it prints to the credential file, and set `"credential": {"env": "CLAUDE_CODE_OAUTH_TOKEN", "file": ...}`. `--bare` only accepts `ANTHROPIC_API_KEY`, so with this credential the worker drops `--bare` and passes `--setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence` instead: no user, project or local settings, hooks, MCP servers, skills or saved sessions. Claude Code still reads the repository's `CLAUDE.md`, which `--bare` would skip. A subscription is personal: use it only for your own tasks (see [team.md](team.md)).
+
 | Stream line | Becomes |
 | --- | --- |
 | `{"type":"assistant","message":{"content":[{"type":"text","text":...}]}}` | progress |
