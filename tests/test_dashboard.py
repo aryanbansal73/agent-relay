@@ -207,6 +207,9 @@ def test_static_files_and_csp(hub):
     assert client.get("/dashboard/../api.py").status_code == 404
     assert client.get("/dashboard/nothing.js").status_code == 404
     assert client.get("/dashboard/approve/not-an-id").status_code == 404
+    for bare in ("/", "/dashboard"):
+        response = client.get(bare, follow_redirects=False)
+        assert response.status_code == 307 and response.headers["location"] == "/dashboard/", bare
 
 
 def test_ui_never_uses_innerhtml_or_inline_script():
