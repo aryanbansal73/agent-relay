@@ -27,7 +27,8 @@ async function decide(info, decision) {
       authenticator_data: b64u.enc(cred.response.authenticatorData), client_data_json: b64u.enc(cred.response.clientDataJSON),
       signature: b64u.enc(cred.response.signature) }) });
   const data = await res.json().catch(() => ({}));
-  banner.textContent = res.ok ? `Recorded: task is now ${data.status}.` : `Refused: ${data.detail || res.status}`;
+  banner.textContent = res.ok && data.status === "awaiting_approval" ? "Recorded. One more person has to approve this plan."
+    : res.ok ? `Recorded: task is now ${data.status}.` : `Refused: ${data.detail || res.status}`;
   if (res.ok) view.replaceChildren();
 }
 

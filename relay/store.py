@@ -9,7 +9,7 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import budgets, control, effort, modes, pipelines, policies, profiles, reconcile, routing, steering
+from . import budgets, control, effort, modes, pipelines, policies, profiles, reconcile, routing, steering, team
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 4
@@ -157,6 +157,7 @@ class Store:
             steering.ensure(db)
             pipelines.ensure(db)  # IF NOT EXISTS tables: no schema-version bump
             profiles.ensure(db)
+            team.ensure(db, self._now())
             db.execute("CREATE TABLE IF NOT EXISTS effort_rungs (task_id TEXT PRIMARY KEY, rung INTEGER NOT NULL)")
 
     def close(self):
@@ -198,6 +199,7 @@ class Store:
             **control.read_fields(db, row, status),
             **steering.read_fields(db, task_id),
             **pipelines.read_fields(db, task_id, status),
+            **team.read_fields(db, task_id, status, json.loads(row["plan"]), row["digest"]),
         }
 
     # Routing state: latest heartbeats, hub-side adapter limits and re-planning.
@@ -206,10 +208,27 @@ class Store:
         return [(json.loads(row["heartbeat"]), row["received"])
                 for row in db.execute("SELECT heartbeat, received FROM workers")]
 
+    def _fleet_for(self, db, task, claimant):
+        """(the heartbeats this member's task may use, why pool devices are left out): see relay.team."""
+        return team.usable_fleet(db, self._fleet(db), task, claimant, self._now())
+
+    def still_eligible(self, db, task_id, task, plan):
+        """Whether people, consent and access still allow a planned pair. Load and limits are not considered."""
+        claimant = team.entry(db, task_id)["claimed_by"]
+        if claimant is None:
+            return False
+        if plan["worker_id"] == routing.MOCK_WORKER["worker_id"]:
+            return True
+        return any(hb["worker_id"] == plan["worker_id"] and any(a["adapter"] == plan["adapter"] for a in hb["adapters"])
+                   for hb, _ in self._fleet_for(db, task, claimant)[0])
+
     def _limits(self, db):
         return [dict(row) for row in db.execute("SELECT * FROM adapter_limits")]
 
     def _route(self, db, task, task_id=None):
+        claimant = team.entry(db, task_id)["claimed_by"]
+        if claimant is None:
+            return dict(team.INBOX)
         if task.get("mode") == "manual":
             # The owner assigns a pair; the hub proposes nothing but still records the classification.
             return dict(modes.MANUAL_WAIT, routing=routing.routing_note(task, None, profiles.load(db)))
@@ -217,7 +236,16 @@ class Store:
             task, why = pipelines.narrow(db, task_id, task)
             if why:
                 return {"worker_id": None, "adapter": None, "reason": why}
-        return routing.plan(task, self._fleet(db), self._limits(db), self._now(), profiles.load(db))
+        fleet, notes = self._fleet_for(db, task, claimant)
+        plan = routing.plan(task, fleet, self._limits(db), self._now(), profiles.load(db))
+        if plan["worker_id"] is None:
+            return dict(plan, reason=plan["reason"] + " In the pool: " + "; ".join(notes) + ".") if notes else plan
+        return self._with_context(db, plan, task, task_id)
+
+    def _with_context(self, db, plan, task, task_id):
+        """Shared notes go into the plan, so the digest a person approves covers what the agent is told."""
+        notes = team.plan_context(db, task, task_id)
+        return dict(plan, context=notes) if notes else plan
 
     def _limit(self, db, worker_id, adapter, until, reason):
         until = min(until, self._now() + MAX_LIMIT_SECONDS)
@@ -312,7 +340,10 @@ class Store:
             self._refresh(db)
             return self._read(db, task_id)
 
-    def submit(self, key, task, plan=None):
+    def submit(self, key, task, plan=None, *, member=team.OWNER, inbox=False):
+        """Queue a task. Its creator claims it at once, unless it goes to the inbox for anyone to take."""
+        if member != team.OWNER:
+            key = f"member:{member}:{key}"  # one member's keys never collide with another's
         with self._transaction() as db:
             row = db.execute("SELECT task_id, task FROM tasks WHERE submission_key = ?", (key,)).fetchone()
             if row:
@@ -320,6 +351,7 @@ class Store:
                     raise ValueError("Idempotency key already used for a different task")
                 return self._read(db, row["task_id"])
             task_id = uuid4().hex
+            team.add_task(db, self._now(), task_id, member, None if inbox else member)
             template = pipelines.lookup(db, task.get("pipeline"))
             if template is not None:
                 pipelines.create(self, db, task_id, key, task, template)
@@ -352,7 +384,8 @@ class Store:
             policies.settle(self, db, task_id)
             return self._read(db, task_id)
 
-    def decide(self, task_id, digest, decision):
+    def decide(self, task_id, digest, decision, member=team.OWNER):
+        """Record one member's decision. An approval that needs a second person leaves the task waiting."""
         with self._transaction() as db:
             current = self._read(db, task_id)
             if current["digest"] != digest:
@@ -365,13 +398,19 @@ class Store:
             if decision == "cancel" and status in ("blocked", "awaiting_approval", "queued", "running"):
                 status = "cancelled"
             elif status == "awaiting_approval" and decision in ("approve", "reject"):
+                if decision == "approve":
+                    approvers = team.record_approval(db, self._now(), task_id, digest, current["task"], member)
+                    if approvers is None:
+                        team.audit(db, self._now(), member, "task.approve", task_id, digest=digest, final=False)
+                        return self._read(db, task_id)
                 status = pipelines.gate_decision(db, task_id, decision) or ("queued" if decision == "approve" else "cancelled")
             else:
                 raise ValueError("Decision not allowed in current state")
             db.execute("UPDATE tasks SET status = ? WHERE task_id = ?", (status, task_id))
             self._span(task_id, "decision", decision=decision, status=status)
+            team.audit(db, self._now(), member, "task." + decision, task_id, digest=digest)
             if decision == "approve":
-                db.execute("UPDATE tasks SET approved_by = 'owner' WHERE task_id = ?", (task_id,))
+                db.execute("UPDATE tasks SET approved_by = ? WHERE task_id = ?", (",".join(approvers), task_id))
             pipelines.advance(self, db)
             return self._read(db, task_id)
 
@@ -382,17 +421,27 @@ class Store:
             SELECT task_id, task, plan, attempts FROM tasks
             WHERE status = 'queued' AND worker_id = ? ORDER BY rowid
         """, (worker_id,)).fetchall()
-        fleet, limits, now = self._fleet(db), self._limits(db), self._now()
+        everyone, limits, now = self._fleet(db), self._limits(db), self._now()
         for row in rows:
             if task_id is not None and task_id != row["task_id"]:
                 continue
             task, plan = json.loads(row["task"]), json.loads(row["plan"])
             # The approved pair must still pass every check, so a limited adapter receives no lease.
             narrowed, _ = pipelines.narrow(db, row["task_id"], task)
+            fleet = everyone
+            if self._routed:
+                # Consent, access and account ownership are checked again at the moment work is handed out.
+                if not self.still_eligible(db, row["task_id"], task, plan):
+                    db.execute("UPDATE tasks SET waiting = ? WHERE task_id = ?", (
+                        f"{worker_id} may not take this task now: its owner's sharing settings or daily limit say no.",
+                        row["task_id"]))
+                    continue
+                fleet, _ = self._fleet_for(db, task, team.entry(db, row["task_id"])["claimed_by"])
             if self._routed and not routing.eligible_pair(narrowed, (worker_id, plan["adapter"]), fleet, limits, now):
                 continue
-            waiting = budgets.claim_refusal(db, self.max_project_usd_per_day, task, fleet, worker_id,
-                                            plan["adapter"], now)
+            waiting = budgets.claim_refusal(db, team.project_cap(db, self.max_project_usd_per_day, task["project"]),
+                                            task, everyone, worker_id, plan["adapter"], now)
+            waiting = waiting or team.budget_refusal(db, task, row["task_id"], everyone, worker_id, plan["adapter"], now)
             db.execute("UPDATE tasks SET waiting = ? WHERE task_id = ?", (waiting, row["task_id"]))
             if waiting is None:
                 return row
@@ -424,6 +473,7 @@ class Store:
             db.execute("INSERT INTO leases VALUES (?, ?, ?, ?)", (lease_id, row["task_id"], attempt_id, worker_id))
             plan = json.loads(row["plan"])
             budgets.start_attempt(db, self._fleet(db), row["task_id"], attempt_id, worker_id, task, plan, now)
+            team.start_attempt(db, attempt_id, row["task_id"])
             lease = {
                 "lease_id": lease_id,
                 "attempt_id": attempt_id,
@@ -551,7 +601,7 @@ class Store:
             db.execute("UPDATE tasks SET status = 'failed' WHERE task_id = ?", (row["task_id"],))
             return
         new = self._route(db, task, row["task_id"])
-        if new == plan:
+        if team.same_plan(new, plan):
             # The approved pair is still the best eligible one, so its approval stands.
             db.execute("UPDATE tasks SET status = 'queued' WHERE task_id = ?", (row["task_id"],))
         else:

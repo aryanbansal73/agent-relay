@@ -83,7 +83,8 @@ def install_operator(app, store, owner):
     @app.post("/v1/tasks/{task_id}/assign", dependencies=owner)
     def assign(task_id: str, body: Assignment, request: Request):
         dash().before_decision(request, task_id, "approve")  # assigning is an approval: restricted needs a passkey
-        result = modes.assign(store, task_id, body.digest, body.worker_id, body.adapter)
+        result = modes.assign(store, task_id, body.digest, body.worker_id, body.adapter,
+                              request.state.member["member_id"])
         dash().after_decision(task_id, body.digest, "approve")
         return result
 

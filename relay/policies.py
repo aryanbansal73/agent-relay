@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from . import routing
+from . import routing, team
 
 
 def _json(value):
@@ -78,6 +78,10 @@ def settle(store, db, task_id=None):
         task, plan = json.loads(row["task"]), json.loads(row["plan"])
         owner_trigger = task.get("trigger", {"kind": "owner"})["kind"] == "owner"
         found = next((pid for pid, policy in active if owner_trigger and covers(policy, task, plan)), None)
+        if task["classification"] == "restricted" and (
+                team.approvals_needed(db, task) > 1
+                or not team.maintains(db, team.member(db, team.entry(db, row["task_id"])["claimed_by"]), task["project"])):
+            found = None  # a standing policy never replaces a maintainer's or a second person's approval
         by = row["approved_by"]
         if found and row["status"] == "awaiting_approval":
             db.execute("UPDATE tasks SET status = 'queued', approved_by = ? WHERE task_id = ?",

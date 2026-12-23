@@ -136,13 +136,16 @@ def notifiers_from(*, ntfy_url=None, ntfy_token_file=None, telegram_token_file=N
 
 class Approvals:
     def __init__(self, db, store, passkeys, *, clock=None, notifiers=(), base_url=None, task_ids=None,
-                 review_ids=None):
+                 review_ids=None, recipients=None, may_approve=None):
         self.db, self.store, self.passkeys = db, store, passkeys
         self._now = clock or time
         self.notifiers = list(notifiers)  # the dashboard channel is the request list itself
         self.base_url = base_url
         self._task_ids = task_ids  # callable returning task IDs waiting for approval
         self._review_ids = review_ids  # callable returning task IDs in review
+        # Who hears about a task ("approval" or "review") as member IDs, and who may approve it.
+        self._recipients = recipients or (lambda kind, read: None)
+        self._may_approve = may_approve or (lambda member_id, read: True)
         self._stop = Event()
         self._thread = None
         self.sent = []
@@ -206,9 +209,13 @@ class Approvals:
         for task_id in fresh:
             message = {"type": "review", "task_id": task_id, "url": f"{self.base_url or ''}/dashboard/#/task/{task_id}"}
             self.sent.append(message)
-            for notifier in self.notifiers:
-                if notifier.name == "push":
-                    Thread(target=self._send, args=(notifier, message), daemon=True).start()
+            self.push(message, self._recipients("review", {"task_id": task_id, "task": None}))
+
+    def push(self, message, members=None):
+        """Phones only, for things that are not a request to approve."""
+        for notifier in self.notifiers:
+            if notifier.name == "push":
+                Thread(target=self._send, args=(notifier, message, members), daemon=True).start()
 
     def renew(self, task_id):
         """A fresh request for the digest a task waits on (the owner asks, so an expired one is replaced)."""
@@ -228,13 +235,17 @@ class Approvals:
         message = {"type": "approval_request", "request_id": request_id, "task_id": read["task_id"], **summary(read),
                    "url": f"{self.base_url or ''}/dashboard/approve/{request_id}"}
         self.sent.append(message)
+        members = self._recipients("approval", read)
         for notifier in self.notifiers:
-            Thread(target=self._send, args=(notifier, message), daemon=True).start()
+            Thread(target=self._send, args=(notifier, message, members), daemon=True).start()
 
     @staticmethod
-    def _send(notifier, message):
+    def _send(notifier, message, members=None):
         try:
-            notifier.send(message)
+            if notifier.name == "push":
+                notifier.send(message, members)
+            else:
+                notifier.send(message)
         except Exception as exc:  # delivery is best effort and never decides anything
             log.warning("%s notification failed: %s", notifier.name, type(exc).__name__)
 
@@ -281,7 +292,7 @@ class Approvals:
             c.execute("INSERT INTO approval_nonces VALUES (?, ?, ?)", (nonce, request_id, now + NONCE_SECONDS))
         return {"request_id": request_id, "task_id": row["task_id"], "digest": row["digest"],
                 "expires_at": row["expires"], "nonce": nonce, "rp_id": self.passkeys.rp_id,
-                "credential_ids": self.passkeys.credential_ids(),
+                "credential_ids": self.passkeys.credential_ids(self._recipients("credentials", read)),
                 "plan": {"worker_id": read["plan"].get("worker_id"), "adapter": read["plan"].get("adapter"),
                          "reason": read["plan"].get("reason")},
                 **summary(read)}
@@ -297,8 +308,14 @@ class Approvals:
                 raise PasskeyError("Unknown or expired nonce")
             c.execute("DELETE FROM approval_nonces WHERE nonce = ?", (nonce,))
         credential = self.passkeys.verify_assertion(challenge_for(request_id, row["digest"], nonce, decision), **assertion)
+        member_id = self.passkeys.member_of(credential)
+        if member_id is None or not self._may_approve(member_id, self.store.get(row["task_id"])):
+            raise PasskeyError("This passkey's owner may not approve this task")
         # The store refuses a stale digest, so a plan that changed between the checks still fails.
-        result = self.store.decide(row["task_id"], row["digest"], decision)
+        result = self.store.decide(row["task_id"], row["digest"], decision, member_id)
+        if result["status"] == "awaiting_approval":  # this plan needs a second person: the request stays open
+            return {"request_id": request_id, "task_id": row["task_id"], "status": result["status"],
+                    "decided_by": "passkey", "approvals": len(result["board"]["approvals"])}
         with self.db.tx() as c:
             c.execute("UPDATE approval_requests SET state = ?, decided_by = ? WHERE request_id = ?",
                       ("approved" if decision == "approve" else "rejected", "passkey:" + credential, request_id))

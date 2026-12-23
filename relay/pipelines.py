@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from jsonschema import Draft202012Validator, FormatChecker
 
-from . import control
+from . import control, team
 
 RESERVED = "parser-handoff"  # the phase 2 handoff demo's pipeline value
 SCHEMA = Draft202012Validator(
@@ -140,6 +140,8 @@ def create(store, db, parent_id, key, task, template):
         """, (child_id, f"pipeline:{parent_id}:{step['id']}", _json(envelope), *assignment[:4]))
         db.execute("INSERT INTO pipeline_steps (task_id, parent_task_id, step_id, position, step) VALUES (?, ?, ?, ?, ?)",
                    (child_id, parent_id, step["id"], position, _json(step)))
+        parent = team.entry(db, parent_id)
+        team.add_task(db, store._now(), child_id, parent["created_by"], parent["claimed_by"])
         store._span(child_id, "submit", key=f"pipeline:{parent_id}:{step['id']}")
     advance(store, db)
 

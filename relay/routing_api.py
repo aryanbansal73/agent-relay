@@ -1,10 +1,10 @@
 """Owner routes for task classification and routing profiles."""
 from typing import Literal
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import effort, profiles, routing
+from . import effort, profiles, routing, team
 
 KIND = Literal["docs", "tests", "bugfix", "review", "refactor", "feature", "investigate", "ops"]
 TIER = Literal["low", "medium", "high", "xhigh", "max"]
@@ -57,7 +57,7 @@ def install_routing(app, store, owner):
             return profiles.load(db)[kind]
 
     @app.post("/v1/routing/classify", dependencies=owner)
-    def classify(body: Preview):
+    def classify(body: Preview, request: Request):
         """Classify a draft and show which pair would get it now. Submits nothing, reserves nothing."""
         task = body.model_dump(exclude_none=True)
         task["limits"] = {"max_attempts": task.pop("max_attempts"), "max_cost_usd": task.pop("max_cost_usd")}
@@ -65,33 +65,41 @@ def install_routing(app, store, owner):
             loaded = profiles.load(db)
             result = {"routing": routing.routing_note(task, None, loaded)}
             if body.project and body.allowed_adapters:
-                pairs, why = routing.evaluate(task, store._fleet(db), store._limits(db), store._now(), loaded)
+                fleet, notes = store._fleet_for(db, task, request.state.member["member_id"])
+                pairs, why = routing.evaluate(task, fleet, store._limits(db), store._now(), loaded)
                 result["pairs"] = [{
                     "worker_id": w["worker_id"], "adapter": e["adapter"],
                     "model": (loaded.get(result["routing"]["kind"], {}).get("models") or {}).get(e["adapter"]),
                 } for w, e in pairs]
                 if not pairs:
-                    result["reason"] = why
+                    result["reason"] = why + (" In the pool: " + "; ".join(notes) + "." if notes else "")
             return result
 
 
 def install_fleet(app, store, owner):
     @app.get("/v1/fleet", dependencies=owner)
-    def fleet():
+    def fleet(request: Request):
         """Every worker's last heartbeat with liveness, plus active adapter limits: the Agents view."""
+        me = request.state.member
         with store._transaction() as db:
             now = store._now()
+            seen = [(hb, received) for hb, received in store._fleet(db)
+                    if me["role"] in ("owner", "maintainer") or team.device(db, hb["worker_id"])["shared"]
+                    or team.device(db, hb["worker_id"])["owner_id"] == me["member_id"]]
             workers = [{
                 "worker_id": hb["worker_id"], "live": now - received < routing.HEARTBEAT_TTL,
                 "last_heartbeat": routing.iso(received), "os": hb.get("os"), "sandbox": hb.get("sandbox"),
                 "slots": hb.get("slots"), "tools": hb.get("tools", []), "projects": hb.get("projects", []),
                 "adapters": [{k: a.get(k) for k in ("adapter", "version", "account_alias", "egress", "state")}
-                             for a in hb.get("adapters", [])],
-            } for hb, received in store._fleet(db)]
+                             | {"account": team.account_kind(db, hb["worker_id"], a)} for a in hb.get("adapters", [])],
+                "owner": team.device(db, hb["worker_id"])["owner_id"], "shared": team.device(db, hb["worker_id"])["shared"],
+            } for hb, received in seen]
             mock = routing.MOCK_WORKER
             workers.append({"worker_id": mock["worker_id"], "live": True, "last_heartbeat": None, "os": None,
                             "sandbox": "none", "slots": None, "tools": mock["tools"], "projects": mock["projects"],
                             "adapters": [dict(a, version="built-in", account_alias="mock") for a in mock["adapters"]],
                             "builtin": True})
         limits = store.limits()  # its own transaction: the store lock is not re-entrant
-        return {"workers": sorted(workers, key=lambda w: w["worker_id"]), "limits": limits}
+        names = {w["worker_id"] for w in workers}
+        return {"workers": sorted(workers, key=lambda w: w["worker_id"]),
+                "limits": [item for item in limits if item["worker_id"] in names or me["role"] in ("owner", "maintainer")]}

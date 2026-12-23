@@ -1,4 +1,4 @@
-"""WebAuthn for one owner: ES256 passkeys, `none` attestation, user verification required.
+"""WebAuthn for the hub's members: ES256 passkeys, `none` attestation, user verification required.
 
 Only what the hub needs is implemented: a small CBOR reader, COSE EC2 P-256 keys, registration and
 assertion checks. Signatures use the `cryptography` package.
@@ -119,28 +119,58 @@ class Passkeys:
         if not self.configured:
             raise PasskeyError("Passkeys are not configured: start serve with --rp-id and --origin")
 
-    def credential_ids(self):
+    def credential_ids(self, members=None):
+        """Every credential, or those of the given member IDs."""
         with self.db.tx() as c:
-            return [row["credential_id"] for row in c.execute("SELECT credential_id FROM passkeys ORDER BY created")]
+            return [row["credential_id"] for row in c.execute("SELECT credential_id, member_id FROM passkeys ORDER BY created")
+                    if members is None or row["member_id"] in members]
+
+    def member_of(self, credential_id):
+        with self.db.tx() as c:
+            row = c.execute("SELECT member_id FROM passkeys WHERE credential_id = ?", (credential_id,)).fetchone()
+        return row["member_id"] if row else None
+
+    # Signing in: the passkey itself says who it is, so no name is asked for or revealed.
+
+    def begin_signin(self):
+        self.require_configured()
+        challenge, now = b64e(secrets.token_bytes(32)), self._now()
+        with self.db.tx() as c:
+            c.execute("DELETE FROM signin_challenges WHERE expires < ?", (now,))
+            c.execute("""DELETE FROM signin_challenges WHERE challenge IN (
+                         SELECT challenge FROM signin_challenges ORDER BY rowid DESC LIMIT -1 OFFSET 999)""")
+            c.execute("INSERT INTO signin_challenges VALUES (?, ?)", (challenge, now + CHALLENGE_SECONDS))
+        return {"challenge": challenge, "rp_id": self.rp_id, "timeout": CHALLENGE_SECONDS * 1000}
+
+    def finish_signin(self, challenge, **assertion):
+        """Spend a challenge and return the member whose passkey signed it."""
+        with self.db.tx() as c:
+            row = c.execute("SELECT expires FROM signin_challenges WHERE challenge = ?", (challenge,)).fetchone()
+            c.execute("DELETE FROM signin_challenges WHERE challenge = ?", (challenge,))
+        if row is None or row["expires"] < self._now():
+            raise PasskeyError("Unknown or expired sign-in challenge")
+        return self.member_of(self.verify_assertion(b64d(challenge), **assertion))
 
     # Registration
 
-    def begin_registration(self):
+    def begin_registration(self, member_id="owner", name="owner", display="Relay owner"):
         self.require_configured()
         challenge = b64e(secrets.token_bytes(32))
         now = self._now()
         with self.db.tx() as c:
             c.execute("DELETE FROM registrations WHERE expires < ?", (now,))
-            c.execute("INSERT INTO registrations VALUES (?, ?)", (challenge, now + CHALLENGE_SECONDS))
+            c.execute("INSERT INTO registrations (challenge, expires, member_id) VALUES (?, ?, ?)",
+                      (challenge, now + CHALLENGE_SECONDS, member_id))
         return {
             "challenge": challenge,
             "rp": {"id": self.rp_id, "name": "Agent Relay"},
-            "user": {"id": b64e(b"relay-owner"), "name": "owner", "displayName": "Relay owner"},
+            "user": {"id": b64e(b"relay-owner" if member_id == "owner" else member_id.encode()),
+                     "name": name, "displayName": display},
             "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
             "authenticatorSelection": {"userVerification": "required", "residentKey": "preferred"},
             "attestation": "none",
             "timeout": CHALLENGE_SECONDS * 1000,
-            "excludeCredentials": [{"type": "public-key", "id": cid} for cid in self.credential_ids()],
+            "excludeCredentials": [{"type": "public-key", "id": cid} for cid in self.credential_ids([member_id])],
         }
 
     def _client_data(self, raw, expected_type, challenge_b64):
@@ -171,7 +201,7 @@ class Passkeys:
             raise PasskeyError("User verification flag missing")
         return flags, struct.unpack(">I", auth_data[33:37])[0]
 
-    def finish_registration(self, credential_id, client_data_json, attestation_object):
+    def finish_registration(self, credential_id, client_data_json, attestation_object, member_id="owner"):
         self.require_configured()
         raw_client = b64d(client_data_json)
         try:
@@ -179,9 +209,9 @@ class Passkeys:
         except (ValueError, AttributeError):
             raise PasskeyError("clientDataJSON is not JSON") from None
         with self.db.tx() as c:
-            row = c.execute("SELECT expires FROM registrations WHERE challenge = ?",
+            row = c.execute("SELECT expires, member_id FROM registrations WHERE challenge = ?",
                             (challenge if isinstance(challenge, str) else "",)).fetchone()
-            if row is None or row["expires"] < self._now():
+            if row is None or row["expires"] < self._now() or row["member_id"] != member_id:
                 raise PasskeyError("Unknown or expired registration challenge")
             c.execute("DELETE FROM registrations WHERE challenge = ?", (challenge,))  # single use
         self._client_data(raw_client, "webauthn.create", challenge)
@@ -213,8 +243,8 @@ class Passkeys:
         with self.db.tx() as c:
             if c.execute("SELECT 1 FROM passkeys WHERE credential_id = ?", (b64e(cred_id),)).fetchone():
                 raise PasskeyError("Credential already registered")
-            c.execute("INSERT INTO passkeys VALUES (?, ?, ?, ?, ?)",
-                      (b64e(cred_id), key[-2], key[-3], count, self._now()))
+            c.execute("INSERT INTO passkeys (credential_id, x, y, sign_count, created, member_id) VALUES (?, ?, ?, ?, ?, ?)",
+                      (b64e(cred_id), key[-2], key[-3], count, self._now(), member_id))
         return {"credential_id": b64e(cred_id)}
 
     # Assertion

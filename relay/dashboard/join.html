@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Join · Agent Relay</title>
+<link rel="stylesheet" href="/dashboard/style.css">
+<script src="/dashboard/join.js" defer></script>
+</head>
+<body class="approve">
+<header class="topbar"><div class="topbar-inner"><span class="brand">Agent Relay</span></div></header>
+<main class="page">
+  <div class="page-head"><div><h1>Join the team</h1><p>You were invited to this Agent Relay hub.</p></div></div>
+  <section class="card"><form class="card-body" id="join">
+    <label class="field"><span>Your name</span><input type="text" id="name" maxlength="60" autocomplete="name" placeholder="As the invite has it"></label>
+    <button type="submit" class="primary" id="go">Join</button>
+    <p class="muted">After joining, add a passkey under Settings. You need it to sign in again.</p>
+  </form></section>
+</main>
+<p class="banner" id="banner" role="status"></p>
+</body>
+</html>
