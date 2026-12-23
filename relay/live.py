@@ -14,9 +14,12 @@ from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from . import team
+
 SNAPSHOT = """
     SELECT t.task_id, t.status, t.version, t.attempts,
-           (SELECT max(e.seq) FROM events e WHERE e.lease_id = t.lease_id) AS seq
+           (SELECT max(e.seq) FROM events e WHERE e.lease_id = t.lease_id) AS seq,
+           json_extract(t.task, '$.project') AS project, json_extract(t.task, '$.classification') AS classification
     FROM tasks t ORDER BY t.rowid DESC LIMIT 200
 """
 MAX_STREAMS = 16
@@ -28,6 +31,7 @@ class Live:
         self.poll, self.keepalive, self.min_gap = poll, keepalive, min_gap
         self.lifetime = STREAM_SECONDS
         self._db = sqlite3.connect(f"file:{hub_path}?mode=ro", uri=True, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
         self._db_lock = Lock()
         self._subs = set()
         self._closed = False
@@ -46,25 +50,40 @@ class Live:
             except RuntimeError:  # that loop has closed
                 self._subs.discard((loop, event))
 
-    def snapshot(self):
+    def snapshot(self, member_id=team.OWNER):
+        """(the newest tasks this member may see, their unread notifications), or None once they are removed."""
         with self._db_lock:
             if self._closed:
-                return {}
-            rows = self._db.execute(SNAPSHOT).fetchall()
-        return {r[0]: {"status": r[1], "version": r[2], "attempts": r[3], "seq": r[4]} for r in rows}
+                return {}, 0
+            who = team.member(self._db, member_id)
+            if who is None:
+                return None
+            allowed = {}  # access is looked up once per project and data class, on every snapshot
+            rows = []
+            for r in self._db.execute(SNAPSHOT).fetchall():
+                key = (r["project"], r["classification"])
+                if key not in allowed:
+                    allowed[key] = team.can_see(self._db, who, *key)
+                if allowed[key]:
+                    rows.append(r)
+            unread = team.unread(self._db, member_id)
+        return {r[0]: {"status": r[1], "version": r[2], "attempts": r[3], "seq": r[4]} for r in rows}, unread
 
     @staticmethod
     def _frame(event, data):
         return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
-    async def events(self, request, *, lifetime=None):
+    async def events(self, request, *, lifetime=None, member_id=team.OWNER):
         lifetime = self.lifetime if lifetime is None else lifetime
         loop, wake = asyncio.get_running_loop(), asyncio.Event()
         sub = (loop, wake)
         self._subs.add(sub)
         started = last_beat = monotonic()
         try:
-            previous = await run_in_threadpool(self.snapshot)
+            first = await run_in_threadpool(self.snapshot, member_id)
+            if first is None:
+                return
+            previous, unread = first
             yield "retry: 3000\n\n" + self._frame("hello", {"tasks": len(previous)})
             while not self._closed and monotonic() - started < lifetime:
                 try:
@@ -74,7 +93,13 @@ class Live:
                 wake.clear()
                 if self._closed or await request.is_disconnected():
                     break
-                current = await run_in_threadpool(self.snapshot)
+                latest = await run_in_threadpool(self.snapshot, member_id)
+                if latest is None:
+                    break
+                current, now_unread = latest
+                if now_unread != unread:
+                    unread = now_unread
+                    yield self._frame("notifications", {"unread": unread})
                 for task_id, row in current.items():
                     if previous.get(task_id) != row:
                         yield self._frame("task", {"task_id": task_id, **row})
@@ -94,5 +119,5 @@ def install_live(app, live, owner):
         """Server-sent events: `task` events with a task ID, status, plan version and latest event number."""
         if len(live._subs) >= MAX_STREAMS:
             raise HTTPException(429, "Too many live streams open: close a dashboard tab")
-        return StreamingResponse(live.events(request), media_type="text/event-stream",
+        return StreamingResponse(live.events(request, member_id=request.state.member["member_id"]), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

@@ -210,10 +210,10 @@ def test_static_files_and_csp(hub):
 
 
 def test_ui_never_uses_innerhtml_or_inline_script():
-    for name in ("app.js", "approve.js"):
+    for name in ("app.js", "approve.js", "team.js", "join.js"):
         source = (ROOT / "relay" / "dashboard" / name).read_text()
         assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", source), name
-    for name in ("index.html", "approve.html"):
+    for name in ("index.html", "approve.html", "join.html"):
         html = (ROOT / "relay" / "dashboard" / name).read_text()
         assert not re.search(r"<script(?![^>]*\bsrc=)|\son\w+=|style=", html), name
 

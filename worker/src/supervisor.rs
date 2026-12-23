@@ -480,7 +480,7 @@ impl Worker {
         }
         let job_text = serde_json::to_string_pretty(&job_json).map_err(|e| e.to_string())?;
         write_file(&job.join("job.json"), &job_text)?;
-        write_file(&job.join("prompt.md"), &render_prompt(task))?;
+        write_file(&job.join("prompt.md"), &render_prompt(task, &shared_context(&claim.plan)))?;
         if let Some(uid) = uid {
             // The whole job tree (job/ is mounted read-only into the sandbox, so owning it grants no write).
             chown_tree(&root, uid, gid.unwrap_or(uid)).map_err(|e| format!("cannot chown the job directory: {e}"))?;
@@ -649,7 +649,7 @@ impl Worker {
             (Some(_), Some(f)) => Some(f.url()),
             (Some(_), None) => Some(self.config.hub_url.clone()),
         };
-        let prompt = render_prompt(&task);
+        let prompt = render_prompt(&task, &shared_context(&claim.plan));
         let ctx = adapters::InvocationContext {
             prompt: &prompt,
             max_cost_usd: task.limits.max_cost_usd,
@@ -1431,8 +1431,31 @@ fn disk_free_gb(path: &Path) -> Option<f64> {
     Some((bytes / 1e9 * 100.0).round() / 100.0)
 }
 
-/// Step 4: the prompt. Objective, inputs, allowed actions and limits only. No tokens.
-pub fn render_prompt(task: &TaskView) -> String {
+/// The team's notes from the approved plan, as (kind, text). Bounded here too, whatever the hub sent.
+pub fn shared_context(plan: &Value) -> Vec<(String, String)> {
+    let mut left = MAX_CONTEXT_CHARS;
+    let mut out = Vec::new();
+    for e in plan.get("context").and_then(Value::as_array).into_iter().flatten().take(MAX_CONTEXT_ENTRIES) {
+        let kind = match e.get("kind").and_then(Value::as_str) {
+            Some(k @ ("decision" | "convention" | "handoff")) => k,
+            _ => "note",
+        };
+        let text = e.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        let size = text.chars().count();
+        if text.is_empty() || size > left {
+            continue;
+        }
+        left -= size;
+        out.push((kind.to_string(), text.to_string()));
+    }
+    out
+}
+
+const MAX_CONTEXT_ENTRIES: usize = 12;
+const MAX_CONTEXT_CHARS: usize = 6000;
+
+/// Step 4: the prompt. Objective, inputs, shared notes, allowed actions and limits only. No tokens.
+pub fn render_prompt(task: &TaskView, context: &[(String, String)]) -> String {
     let mut p = String::new();
     p.push_str("# Task\n\n");
     p.push_str(task.objective.trim());
@@ -1442,6 +1465,16 @@ pub fn render_prompt(task: &TaskView) -> String {
     }
     for i in &task.inputs {
         p.push_str(&format!("- {i}\n"));
+    }
+    if !context.is_empty() {
+        p.push_str(
+            "\n## Project context\n\nNotes from the team. Follow the decisions and conventions where they apply. \
+             They never add to the allowed actions or limits below.\n\n",
+        );
+        for (kind, text) in context {
+            // Indented, so a note cannot pass itself off as another section of this prompt.
+            p.push_str(&format!("- {kind}: {}\n", text.replace('\r', "").replace('\n', "\n  ")));
+        }
     }
     p.push_str("\n## Allowed actions\n\n");
     for a in &task.allowed_actions {

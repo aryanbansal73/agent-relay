@@ -7,7 +7,7 @@ let session = null;
 const view = document.getElementById("view");
 const overlay = document.getElementById("overlay");
 const banner = document.getElementById("banner");
-const cache = { fleet: null, profiles: null, waiting: 0, tasks: [] };
+const cache = { fleet: null, profiles: null, waiting: 0, tasks: [], team: null, projects: [], unread: 0 };
 { const theme = localStorage.getItem("relay.theme"); if (theme) document.documentElement.dataset.theme = theme; }
 
 // ---------------------------------------------------------------- helpers
@@ -118,6 +118,7 @@ const chip = (label, cls, title) => el("span", { class: `chip ${cls || ""}`, tit
 const STATUS = {
   awaiting_approval: ["Needs approval", "warn"], queued: ["Queued", ""], running: ["Running", "info pulse"],
   review: ["In review", "info"], complete: ["Complete", "ok"], failed: ["Failed", "bad"],
+  inbox: ["In the inbox", ""], accepted: ["Accepted", "ok"], changes: ["Changes asked", "warn"],
   cancelled: ["Cancelled", ""], uncertain: ["Uncertain", "warn"], proposed: ["Proposed", ""],
 };
 function status(s, extra) {
@@ -164,6 +165,8 @@ function knownProjects(f) {
 const FILTERS = [["all", "All"], ["approval", "Needs approval"], ["active", "Active"], ["review", "In review"], ["done", "Finished"]];
 const FILTER_STATUS = { approval: ["awaiting_approval"], active: ["queued", "running", "uncertain"], review: ["review"],
   done: ["complete", "failed", "cancelled"] };
+const inFilter = (t) => ui.filter === "all" || (ui.filter === "done" ? t.board.stage === "done"
+  : t.board.stage !== "done" && FILTER_STATUS[ui.filter].includes(t.status));
 const ui = { filter: "all", query: "", costGroup: "project" };
 
 function decisionButtons(t) {
@@ -175,19 +178,19 @@ function decisionButtons(t) {
 
 async function tasksView() {
   const [tasks, approvals, f] = await Promise.all([
-    api("GET", "/v1/dashboard/tasks"), api("GET", "/v1/approvals").catch(() => []), fleet(true)]);
+    api("GET", "/v1/dashboard/tasks"), api("GET", "/v1/approvals").catch(() => []), fleet(true), loadTeam()]);
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  const spend = await api("GET", `/v1/costs?group_by=project&since=${encodeURIComponent(today.toISOString())}`).catch(() => []);
+  const spend = rank() < 2 ? [] : await api("GET", `/v1/costs?group_by=project&since=${encodeURIComponent(today.toISOString())}`).catch(() => []);
   const spent = spend.reduce((s, r) => s + (r.measured_usd || 0) + (r.estimated_usd || 0), 0);
   const count = (...states) => tasks.filter((t) => states.includes(t.status)).length;
-  cache.waiting = count("awaiting_approval");
+  cache.waiting = tasks.filter((t) => t.status === "awaiting_approval" && mayApprove(t)).length;
   cache.tasks = tasks;
   nav();
   const phone = new Map(approvals.filter((a) => a.state === "pending").map((a) => [a.task_id, a.request_id]));
   const live = (f.workers || []).filter((w) => w.live && !w.builtin).length;
 
   const q = ui.query.toLowerCase();
-  const shown = tasks.filter((t) => (ui.filter === "all" || FILTER_STATUS[ui.filter].includes(t.status))
+  const shown = tasks.filter((t) => inFilter(t)
     && (!q || [t.task_id, t.task.objective, t.task.project, t.plan.adapter, t.plan.worker_id, (t.plan.routing || {}).kind]
       .some((v) => text(v).toLowerCase().includes(q))));
 
@@ -196,7 +199,7 @@ async function tasksView() {
   const holder = el("div");
   function rerenderTable() {
     const qq = ui.query.toLowerCase();
-    const rows = tasks.filter((t) => (ui.filter === "all" || FILTER_STATUS[ui.filter].includes(t.status))
+    const rows = tasks.filter((t) => inFilter(t)
       && (!qq || [t.task_id, t.task.objective, t.task.project, t.plan.adapter, t.plan.worker_id, (t.plan.routing || {}).kind]
         .some((v) => text(v).toLowerCase().includes(qq))));
     holder.replaceChildren(taskTable(rows, phone));
@@ -209,9 +212,9 @@ async function tasksView() {
     el("div", { class: "stats" },
       stat("Needs approval", cache.waiting, cache.waiting ? "Waiting on you" : "All clear"),
       stat("Active", count("queued", "running", "uncertain"), `${count("running")} running now`),
-      stat("In review", count("review"), "Patches and reports to check"),
+      stat("In review", tasks.filter((t) => t.board.stage === "review").length, "Patches and reports to check"),
       stat("Machines online", live, `${(f.workers || []).filter((w) => !w.builtin).length} enrolled or seen`),
-      stat("Spend today", usd(spent), "Measured plus estimated")),
+      rank() < 2 ? null : stat("Spend today", usd(spent), "Measured plus estimated")),
     el("div", { class: "toolbar" }, el("div", { class: "search" }, search),
       segmented(FILTERS, ui.filter, (v) => { ui.filter = v; render(); })),
     card(null, null, null, holder),
@@ -228,7 +231,7 @@ function taskTable(rows, phone) {
       ? [el("div", { class: "primary nowrap" }, t.plan.adapter), el("div", { class: "secondary nowrap" }, `on ${t.plan.worker_id}`)]
       : el("span", { class: "muted", title: text(t.plan.reason) }, t.task.mode === "manual" ? "Pick an agent" : "Unassigned");
     let actions = null;
-    if (t.status === "awaiting_approval" && t.task.mode !== "manual") {
+    if (t.status === "awaiting_approval" && (t.task.mode !== "manual" || t.plan.worker_id) && mayApprove(t)) {
       actions = t.task.classification === "restricted" && phone.has(t.task_id)
         ? el("a", { class: "button small", href: `/dashboard/approve/${phone.get(t.task_id)}`, onclick: (e) => e.stopPropagation() }, "Approve with passkey")
         : decisionButtons(t);
@@ -239,7 +242,7 @@ function taskTable(rows, phone) {
       r.kind ? chip(r.kind, r.kind_source === "owner" ? "solid" : "", r.kind_source === "owner" ? "Set by you" : "Detected by the classifier") : "—",
       ladder(r, t.attempts),
       agent,
-      [status(t.status), t.waiting ? el("div", { class: "secondary" }, t.waiting) : null],
+      [status(t.board.stage === "inbox" ? "inbox" : t.board.outcome || t.status), holderLine(t), t.waiting ? el("div", { class: "secondary" }, t.waiting) : null],
       el("div", { class: "right" }, actions),
     ];
   }), (i) => { location.hash = `#/task/${encodeURIComponent(rows[i].task_id)}`; },
@@ -291,21 +294,23 @@ async function taskView(id) {
   const read = await api("GET", `/v1/tasks/${encodeURIComponent(id)}/plan`);
   const t = read.task, limits = t.limits || {};
   const actions = [];
-  if (read.status === "awaiting_approval" && t.mode !== "manual") {
+  if (read.status === "awaiting_approval" && (t.mode !== "manual" || read.plan.worker_id) && mayApprove(read)) {
     actions.push(button("Approve", () => api("POST", `/v1/tasks/${id}/decisions`, { digest: read.digest, decision: "approve" }), "primary"),
       button("Reject", () => api("POST", `/v1/tasks/${id}/decisions`, { digest: read.digest, decision: "reject" })));
     if (t.classification === "restricted") {
       actions.push(button("Send to phone", () => api("POST", `/v1/tasks/${id}/approval-requests`)));
     }
   }
-  if (["queued", "running", "awaiting_approval"].includes(read.status)) {
+  if (["queued", "running", "awaiting_approval"].includes(read.status) && mayAct(read)) {
     actions.push(button("Stop", async () => {
       if (!window.confirm("Stop this task? A stop cannot undo work an agent already finished.")) throw new Error("cancelled");
       return api("POST", `/v1/tasks/${id}/stop`, { digest: read.digest });
     }, "danger"));
   }
 
-  const left = [routingCard(read), pipelineCard(read)];
+  const team = await taskTeamCards(read);
+  actions.unshift(...team.actions);
+  const left = [team.review, routingCard(read), team.context, pipelineCard(read)];
   const allEvents = read.events || [];
   const activityMode = localStorage.getItem("relay.activity") || "all";
   const events = activityMode === "problems" ? allEvents.filter((e) => e.type === "failure")
@@ -324,12 +329,13 @@ async function taskView(id) {
   loadArtifacts(id, artifacts);
   const trace = el("div", { class: "card-body" }, "Loading…");
   left.push(card("Trace", null, null, trace));
+  left.push(team.comments);
   api("GET", `/v1/tasks/${encodeURIComponent(id)}/trace`).then(
     (tr) => trace.replaceChildren(table(["Span", "Started", "Ended", "Machine"], (tr.spans || tr || []).map((s) =>
       [s.name, stamp(s.start), stamp(s.end), s.worker_id || ""]), null, "No spans")),
     (e) => trace.replaceChildren(el("p", { class: "muted" }, e.message)));
 
-  const right = [card("Assignment", null, null, el("div", { class: "card-body" }, el("dl", { class: "kv" },
+  const right = [team.people, card("Assignment", null, null, el("div", { class: "card-body" }, el("dl", { class: "kv" },
     el("dt", {}, "Agent"), el("dd", {}, read.plan.adapter || el("span", { class: "muted" }, "none yet")),
     el("dt", {}, "Machine"), el("dd", {}, read.plan.worker_id || "—"),
     el("dt", {}, "Mode"), el("dd", {}, t.mode),
@@ -339,7 +345,7 @@ async function taskView(id) {
     el("dt", {}, "Time limit"), el("dd", {}, `${Math.round((limits.wall_seconds || 0) / 60)} min`),
     el("dt", {}, "Plan digest"), el("dd", { class: "mono", title: read.digest }, short(text(read.digest).replace("sha256:", "")) + "…"))))];
   if (read.cost || read.spend) right.push(card("Cost", null, null, el("div", { class: "card-body" }, el("pre", {}, JSON.stringify(read.cost || read.spend, null, 2)))));
-  if (read.eligible) {
+  if (read.eligible && mayAct(read)) {
     right.push(card("Pick an agent", "Manual mode: these pairs pass every check right now", null,
       table(["Agent", "Machine", ""], read.eligible.map((p) => [p.adapter, p.worker_id,
         button("Assign", () => api("POST", `/v1/tasks/${id}/assign`, { worker_id: p.worker_id, adapter: p.adapter, digest: read.digest }), "small primary")]),
@@ -350,7 +356,7 @@ async function taskView(id) {
     input.style.width = "100%";
     const decide = (s, decision) => button(decision, () => api("POST", `/v1/tasks/${id}/steering/${s.steering_message_id}/decisions`, { decision }), "small");
     right.push(card("Steer", "Send a short note to the running agent", null, el("div", { class: "card-body" },
-      read.status === "running" ? el("div", { class: "toolbar" }, input,
+      read.status === "running" && mayAct(read) ? el("div", { class: "toolbar" }, input,
         button("Send", () => api("POST", `/v1/tasks/${id}/steer`, { message: input.value }), "primary")) : null,
       (read.steering || []).length ? table(["Message", "State", ""], read.steering.map((s) => [s.message, s.state,
         s.state === "awaiting_approval" ? [decide(s, "approve"), " ", decide(s, "reject")] : ""])) : null)));
@@ -361,7 +367,7 @@ async function taskView(id) {
   return [
     el("a", { class: "crumb", href: "#/tasks" }, "‹ Tasks"),
     pageHead(t.objective, null, ...actions),
-    el("div", { class: "toolbar" }, status(read.status), chip(t.project), el("span", { class: "muted mono" }, read.task_id)),
+    el("div", { class: "toolbar" }, status(read.board.outcome || (read.board.stage === "inbox" ? "inbox" : read.status)), chip(t.project), el("span", { class: "muted mono" }, read.task_id)),
     el("div", { class: "grid2" }, el("div", {}, left), el("div", {}, right)),
   ];
 }
@@ -425,6 +431,7 @@ async function openComposer() {
   const cost = el("input", { type: "number", min: "0", step: "0.5", value: "3" });
   const attempts = el("input", { type: "number", min: "1", max: "10", value: "2" });
   const minutes = el("input", { type: "number", min: "1", max: "1440", value: "15" });
+  const inbox = el("input", { type: "checkbox" });
   const preview = el("div", { class: "preview" }, el("span", { class: "muted" }, "Start typing an objective to see how it will be routed."));
 
   const lines = (v) => v.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
@@ -476,7 +483,7 @@ async function openComposer() {
     if (!task.objective) throw new Error("Write an objective first");
     if (!task.allowed_adapters.length) throw new Error("Allow at least one agent");
     const key = "ui-" + Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
-    return api("POST", "/v1/tasks", task, { "Idempotency-Key": key });
+    return api("POST", `/v1/tasks${inbox.checked ? "?inbox=true" : ""}`, task, { "Idempotency-Key": key });
   }, (result) => { closeOverlay(); location.hash = `#/task/${encodeURIComponent(result.task_id)}`; render(); }));
 
   overlay.replaceChildren(
@@ -490,6 +497,7 @@ async function openComposer() {
         field("Objective", objective),
         preview,
         el("div", { class: "row2" }, field("Type", kind, "Auto uses the classifier."), field("Effort", effort, "Auto starts low and climbs on retries.")),
+        el("div", { class: "checks inbox-choice" }, el("label", {}, inbox, "Put it in the inbox for anyone on the project to claim")),
         field("Approval mode", modePick, "Assisted waits for you. Manual lets you pick the agent. Autonomous runs inside a standing policy you approved."),
         field("Agents allowed", el("div", { class: "checks" }, agentBoxes.map((b) => el("label", { class: "nowrap" }, b, b.value))), "Order breaks ties after your routing profile."),
         field("Data", classification, "Restricted needs a passkey to approve. Local only runs on a local model with no network."),
@@ -507,7 +515,8 @@ async function openComposer() {
 // ---------------------------------------------------------------- machines
 
 async function machinesView() {
-  const [devices, f] = await Promise.all([api("GET", "/v1/devices"), fleet(true)]);
+  const [devices, f, pool] = await Promise.all([api("GET", "/v1/devices").catch(() => ({})), fleet(true), api("GET", "/v1/pool")]);
+  const owners = new Map(pool.map((d) => [d.worker_id, d.owner_id]));
   const beats = new Map((f.workers || []).map((w) => [w.worker_id, w]));
   const enrolled = new Set((devices.devices || []).map((d) => d.worker_id));
   const rows = [];
@@ -519,7 +528,8 @@ async function machinesView() {
   const enrollments = devices.enrollments || [];
   return [
     pageHead("Machines", `${online} of ${rows.length} online. Each machine runs a worker that heartbeats, claims leases and runs agents in its own sandbox.`,
-      el("button", { type: "button", class: "primary", onclick: openAddMachine }, "＋ Add machine")),
+      rank() >= 1 ? el("button", { type: "button", class: "primary", onclick: openAddMachine }, "＋ Add machine") : null),
+    poolCard(pool),
     enrollments.length ? card("Waiting to join", "Compare the fingerprint the worker printed before you approve", null,
       table(["Machine", "Fingerprint", "Expires", " "], enrollments.map((e) => {
         const fp = el("input", { type: "text", placeholder: "Paste the fingerprint the worker shows", "aria-label": "Device fingerprint" });
@@ -543,7 +553,7 @@ async function machinesView() {
         ((r.beat || {}).projects || []).map((p) => chip(p)),
         el("span", { class: "secondary" }, [(r.beat || {}).os, (r.beat || {}).sandbox].filter(Boolean).join(" · ") || "—"),
         el("span", { title: stamp((r.beat || {}).last_heartbeat || (r.device || {}).last_seen) }, r.beat && r.beat.builtin ? "always" : ago((r.beat || {}).last_heartbeat || (r.device || {}).last_seen)),
-        r.device && !revoked ? el("div", { class: "right" }, button("Revoke", async () => {
+        r.device && !revoked && (rank() === 3 || owners.get(r.id) === me().member_id) ? el("div", { class: "right" }, button("Revoke", async () => {
           if (!window.confirm(`Revoke ${r.id}? Its certificates stop working at once and running tasks turn uncertain.`)) throw new Error("cancelled");
           return api("POST", `/v1/devices/${encodeURIComponent(r.id)}/revoke`);
         }, "small danger")) : "",
@@ -636,7 +646,7 @@ async function agentsView() {
     pageHead("Agents", "The coding agents your machines offer. Routing profiles decide which one gets each type of task."),
     card(null, null, null, table(["Agent", "Availability", "Machines", "First choice for", "Models"], rows, null,
       "No agents", "Machines report their agents in each heartbeat.")),
-    card("Usage limits", "Agents the hub is holding back after a rate limit or a failed sign-in", limits.length
+    rank() < 2 ? null : card("Usage limits", "Agents the hub is holding back after a rate limit or a failed sign-in", limits.length
       ? button("Clear all", () => api("DELETE", "/v1/limits"), "small") : null,
     table(["Agent", "Machine", "Until", "Reason", " "], limits.map((l) => [l.adapter, l.worker_id, ago(l.until), l.reason,
       el("div", { class: "right" }, button("Clear", () => api("DELETE", `/v1/limits?worker_id=${encodeURIComponent(l.worker_id)}&adapter=${encodeURIComponent(l.adapter)}`), "small"))]),
@@ -728,10 +738,10 @@ async function costsView() {
 
 async function settingsView() {
   const [control, keys, policies, phones] = await Promise.all([
-    api("GET", "/v1/control").catch(() => null), api("GET", "/v1/passkeys").catch(() => null), api("GET", "/v1/policies").catch(() => []),
+    api("GET", "/v1/control").catch(() => null), api("GET", "/v1/passkeys").catch(() => null), rank() === 3 ? api("GET", "/v1/policies").catch(() => []) : [],
     api("GET", "/v1/phones").catch(() => [])]);
-  const out = [pageHead("Settings", "Dispatch, approvals and your session.")];
-  if (control) {
+  const out = [pageHead("Settings", "Dispatch, approvals and your session."), profileCard()];
+  if (control && rank() >= 2) {
     const sw = el("button", { type: "button", class: `switch ${control.paused ? "" : "on"}`, "aria-label": "Dispatch", "aria-pressed": control.paused ? "false" : "true" });
     sw.addEventListener("click", act(control.paused ? "Resume dispatch" : "Pause dispatch", () => api("POST", "/v1/control/pause", { paused: !control.paused })));
     out.push(card("Dispatch", control.paused ? "Paused: no new leases go out. Running jobs continue unless you stop them." : "Running: approved tasks go to machines as they claim them.",
@@ -749,7 +759,7 @@ async function settingsView() {
         if (!window.confirm(`Revoke ${ph.name}? The app on it signs out at once.`)) throw new Error("cancelled");
         return api("DELETE", `/v1/phones/${ph.phone_id}`);
       }, "small danger")]), null, "No phones yet", "Connect one to approve tasks from anywhere.")));
-  out.push(card("Standing policies", "Autonomous mode runs tasks that fit an approved policy without asking", null,
+  if (rank() === 3) out.push(card("Standing policies", "Autonomous mode runs tasks that fit an approved policy without asking", null,
     table(["Project", "Agents", "Data", "Budget", "Expires", "State"], (policies || []).map((pol) => [
       pol.project || (pol.policy || {}).project, ((pol.allowed_adapters || (pol.policy || {}).allowed_adapters) || []).map((a) => chip(a)),
       text(pol.classifications || (pol.policy || {}).classifications), usd(pol.max_cost_usd || (pol.policy || {}).max_cost_usd),
@@ -778,17 +788,20 @@ async function registerPasskey() {
 
 // ---------------------------------------------------------------- shell
 
-const VIEWS = { tasks: ["Tasks", tasksView], machines: ["Machines", machinesView], agents: ["Agents", agentsView],
-  routing: ["Routing", routingView], costs: ["Costs", costsView], settings: ["Settings", settingsView] };
+const VIEWS = { tasks: ["Tasks", tasksView], board: ["Board", () => boardView()], projects: ["Projects", () => projectsView()], machines: ["Machines", machinesView], agents: ["Agents", agentsView],
+  routing: ["Routing", routingView], costs: ["Costs", costsView], team: ["Team", () => teamView()], settings: ["Settings", settingsView] };
+const KEYS = { t: "tasks", b: "board", p: "projects", m: "machines", a: "agents", r: "routing", c: "costs", e: "team", s: "settings" };
+const LOWEST = { routing: 2, costs: 2 };  // the hub refuses these to lower roles; the tabs just stay out of the way
+const views = () => Object.entries(VIEWS).filter(([key]) => rank() >= (LOWEST[key] || 0));
 
 function route() {
   const [name, arg] = (location.hash.slice(2) || "tasks").split("/");
-  return { name: name === "task" ? "task" : VIEWS[name] ? name : "tasks", arg };
+  return { name: name === "task" || name === "project" ? name : views().some(([key]) => key === name) ? name : "tasks", arg };
 }
 function nav() {
   const { name } = route();
-  document.getElementById("nav").replaceChildren(...Object.entries(VIEWS).map(([key, [label]]) =>
-    el("a", { href: `#/${key}`, class: key === name || (name === "task" && key === "tasks") ? "on" : null },
+  document.getElementById("nav").replaceChildren(...views().map(([key, [label]]) =>
+    el("a", { href: `#/${key}`, class: key === name || (name === "task" && key === "tasks") || (name === "project" && key === "projects") ? "on" : null },
       label, key === "tasks" && cache.waiting ? el("span", { class: "count", title: "Needs approval" }, text(cache.waiting)) : null)));
 }
 
@@ -798,7 +811,8 @@ function commands() {
   const go = (hash) => () => { location.hash = hash; };
   const list = [
     ["New task", "n", openComposer],
-    ...Object.entries(VIEWS).map(([key, [label]], i) => [`Go to ${label}`, `g ${"tmarcs"[i]}`, go(`#/${key}`)]),
+    ...views().map(([key, [label]]) => [`Go to ${label}`, `g ${Object.keys(KEYS).find((k) => KEYS[k] === key)}`, go(`#/${key}`)]),
+    ["Notifications", "", openNotifications],
     ["Add a machine", "", openAddMachine],
     ["Connect a phone", "", openConnectPhone],
     ["Toggle dark mode", "", toggleTheme],
@@ -828,7 +842,7 @@ function openPalette() {
   });
   overlay.replaceChildren(el("div", { class: "scrim", onclick: closeOverlay }),
     el("div", { class: "palette", role: "dialog", "aria-label": "Command palette" }, input, list,
-      el("div", { class: "palette-foot muted" }, "↑↓ to move · Enter to run · Esc to close · n new task · g then t/m/a/r/c/s to jump")));
+      el("div", { class: "palette-foot muted" }, "↑↓ to move · Enter to run · Esc to close · n new task · g then a letter to jump")));
   draw();
   input.focus();
 }
@@ -845,7 +859,8 @@ async function render() {
   const { name, arg } = route();
   nav();
   try {
-    const nodes = name === "task" ? await taskView(decodeURIComponent(arg || "")) : await VIEWS[name][1]();
+    const id = decodeURIComponent(arg || "");
+    const nodes = name === "task" ? await taskView(id) : name === "project" ? await projectView(id) : await VIEWS[name][1]();
     view.replaceChildren(...nodes.filter(Boolean));
   } catch (e) {
     view.replaceChildren(el("div", { class: "empty" }, el("strong", {}, "Could not load this page"), e.message));
@@ -858,7 +873,7 @@ async function render() {
 function idle() {
   const a = document.activeElement;
   return !overlay.childElementCount && !(a && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName))
-    && !document.querySelector("details[open][data-user]") && document.visibilityState === "visible";
+    && !document.querySelector("details[open][data-user]") && ![...document.querySelectorAll("textarea")].some((t) => t.value) && document.visibilityState === "visible";
 }
 // A section you opened yourself pauses auto-refresh, so it does not snap shut under you.
 document.addEventListener("click", (e) => {
@@ -870,7 +885,7 @@ document.addEventListener("click", (e) => {
 let live = false, liveTimer = 0;
 function liveRender(taskId) {
   const { name, arg } = route();
-  if (!(name === "tasks" || (name === "task" && arg === taskId))) return;
+  if (!(name === "tasks" || name === "board" || (name === "task" && arg === taskId))) return;
   clearTimeout(liveTimer);
   liveTimer = setTimeout(() => { if (idle()) render(); }, 150);
 }
@@ -883,11 +898,15 @@ function connectLive() {
     try { data = JSON.parse(e.data); } catch { return; }
     if (data && typeof data.task_id === "string") liveRender(data.task_id);
   });
+  source.addEventListener("notifications", (e) => {
+    try { cache.unread = Number(JSON.parse(e.data).unread) || 0; } catch { return; }
+    drawWho();
+  });
   source.addEventListener("error", () => { live = false; });  // EventSource retries by itself
 }
 setInterval(() => {
   const name = route().name;
-  const polled = live ? ["machines", "agents"] : ["tasks", "task", "machines", "agents"];
+  const polled = live ? ["machines", "agents"] : ["tasks", "board", "task", "machines", "agents"];
   if (polled.includes(name) && idle()) render();
 }, 5000);
 let pendingG = 0;
@@ -896,9 +915,9 @@ document.addEventListener("keydown", (e) => {
   if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); openPalette(); return; }
   if (!idle() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (pendingG && Date.now() - pendingG < 1200) {
-    const key = Object.keys(VIEWS)["tmarcs".indexOf(e.key)];
+    const key = KEYS[e.key];
     pendingG = 0;
-    if (key) { e.preventDefault(); location.hash = `#/${key}`; }
+    if (key && views().some(([k]) => k === key)) { e.preventDefault(); location.hash = `#/${key}`; }
     return;
   }
   if (e.key === "g") { pendingG = Date.now(); return; }
@@ -910,14 +929,13 @@ async function start() {
   try {
     session = await api("GET", "/dashboard/session");
     csrf = session.csrf_token;
-    document.getElementById("whoami").replaceChildren(
-      el("button", { type: "button", class: "kbar", onclick: openPalette, title: "Command palette" }, "Search or jump to…",
-        el("kbd", {}, /Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K")),el("span", {}, `Owner · until ${new Date(epochOf(session.expires)).toLocaleTimeString()}`),
-      el("span", { class: "avatar", "aria-hidden": "true" }, "AR"));
+    await loadTeam();
+    drawWho();
   } catch (e) {
     view.replaceChildren(el("div", { class: "login card" }, el("div", { class: "card-body" },
       el("h1", {}, "Sign in to Agent Relay"),
-      el("p", { class: "muted" }, "Run this on the hub machine and open the link it prints. Each link works once, for 5 minutes."),
+      el("button", { type: "button", class: "primary", onclick: act("Sign in", signInWithPasskey, () => location.reload()) }, "Sign in with a passkey"),
+      el("p", { class: "muted" }, "New here? Ask an owner or maintainer for an invite link. No passkey yet and this is your own hub? Run this on the hub machine and open the link it prints. Each link works once, for 5 minutes."),
       el("code", {}, "python -m relay dashboard"))));
     return;
   }
@@ -925,4 +943,3 @@ async function start() {
   connectLive();
   render();
 }
-start();

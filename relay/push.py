@@ -74,9 +74,10 @@ class PushNotifier:
         with httpx.Client(trust_env=False, timeout=5, follow_redirects=False) as client:
             client.post(url, json=body, headers={"TTL": "3600", "Urgency": "high"}).raise_for_status()
 
-    def send(self, message):
+    def send(self, message, members=None):
+        """Push to every phone, or only to the phones of the given members."""
         body = {k: message[k] for k in POINTER_KEYS if k in message}
-        for phone_id, url in self.phones.push_endpoints():
+        for phone_id, url in self.phones.push_endpoints(members):
             problem = endpoint_problem(url, self.resolve)
             if problem:
                 log.warning("push to phone %s skipped: %s", phone_id, problem)

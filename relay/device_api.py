@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import reconcile
+from . import reconcile, team
 from .devices import SLUG, Refused
 from .gateway import SEAL
 from .memory_api import install_memory
@@ -62,17 +62,35 @@ def install_devices(app, hub: HubContext, owner):
     devices, store = hub.devices, hub.store
 
     @app.post("/v1/devices/pairing-codes", dependencies=owner)
-    def pairing_code(body: PairingRequest):
+    def pairing_code(body: PairingRequest, request: Request):
         if not hub.worker_url:
             raise HTTPException(409, "The worker listener is off: start serve with --worker-listen HOST:PORT")
+        me = request.state.member
+        with store._transaction() as db:
+            if devices.known(body.worker_id) and team.device(db, body.worker_id)["owner_id"] != me["member_id"]:
+                raise HTTPException(409, f"{body.worker_id} already belongs to another member: choose another name")
+            team.reserve_device(db, store._now(), me, body.worker_id)
         return {**devices.pairing_code(body.worker_id), "worker_url": hub.worker_url}
 
+    def owns(request, worker_id):
+        with store._transaction() as db:
+            return team.device(db, worker_id)["owner_id"] == request.state.member["member_id"]
+
     @app.get("/v1/devices", dependencies=owner)
-    def listing():
-        return devices.listing()
+    def listing(request: Request):
+        me, found = request.state.member, devices.listing()
+        if me["role"] in ("owner", "maintainer"):
+            return found
+        with store._transaction() as db:
+            return {key: [d for d in rows if team.device(db, d["worker_id"])["owner_id"] == me["member_id"]]
+                    for key, rows in found.items()}
 
     @app.post("/v1/devices/enrollments/{enrollment_id}/decision", dependencies=owner)
-    def decide(enrollment_id: str, body: EnrollmentDecision):
+    def decide(enrollment_id: str, body: EnrollmentDecision, request: Request):
+        if request.state.member["role"] != "owner" and not any(
+                e["enrollment_id"] == enrollment_id for e in listing(request)["enrollments"]
+                if owns(request, e["worker_id"])):
+            raise HTTPException(404, "Unknown enrollment")
         return devices.decide(enrollment_id, body.decision, body.device_fingerprint)
 
     @app.post("/v1/devices/{worker_id}/revoke", dependencies=owner)

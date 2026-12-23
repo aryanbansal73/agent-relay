@@ -107,6 +107,9 @@ def quarantine(db, name):
             _, version, digest, _, _ = _assignment(task_id, json.loads(task), json.loads(plan), version + 1)
             db.execute("""UPDATE tasks SET version=?,digest=?,approved_by=NULL,status='awaiting_approval'
                           WHERE task_id=?""", (version, digest, task_id))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='pool'").fetchone():
+            db.execute("UPDATE pool SET shared=0")  # sharing is consent: each owner gives it again
+            db.execute("DELETE FROM invites WHERE used_by IS NULL")
     elif name == FLEET:
         db.execute("UPDATE devices SET state='revoked', revoked=coalesce(revoked, ?)", (time(),))
         db.execute("UPDATE certs SET state='revoked'")

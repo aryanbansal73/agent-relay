@@ -4,6 +4,7 @@ import hmac
 import json
 import re
 import secrets
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Literal
 
@@ -20,7 +21,7 @@ from .memory_api import install_memory
 from .ca import CA
 from .device_api import HubContext, install_devices, refuse_device_ids_locally
 from .devices import Devices
-from . import budgets, modes
+from . import budgets, modes, team
 from .live import Live, install_live
 from .push import install_push
 from .signer import RemoteCA
@@ -28,6 +29,7 @@ from .phones import install_feed, install_phones
 from .routing_api import install_fleet, install_routing
 from .operator_api import install_operator
 from .steering import install_steering
+from .team_api import install_team
 from . import pipelines
 from .dashboard_api import Dashboard
 from .traces import Traces, install_traces
@@ -138,7 +140,8 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
             devices.close()
 
     app = FastAPI(openapi_url=None, lifespan=lifespan)
-    app.add_middleware(HostGate, allowed_hosts=["127.0.0.1", "localhost"])
+    app.add_middleware(HostGate, allowed_hosts=[
+        "127.0.0.1", "localhost", *filter(None, [urlsplit(origin or "").hostname])])  # teammates use the origin
 
     def worker_identity(request: Request) -> str:
         """The worker id the bearer credential speaks for."""
@@ -170,6 +173,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     app.state.hub = hub
     issue_token = install_memory(app, store, memory, owner, key=hub.memory_key)
     install_devices(app, hub, owner)
+    install_team(app, dash, store, hub, owner)
     install_operator(app, store, owner)
     install_routing(app, store, owner)
     install_fleet(app, store, owner)
@@ -199,15 +203,21 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
     @app.post("/v1/tasks", dependencies=owner)
-    def submit(task: dict, idempotency_key: str = Header(pattern=r"^[\w.-]{1,128}$")):
+    def submit(task: dict, request: Request, inbox: bool = False,
+               idempotency_key: str = Header(pattern=r"^[\w.-]{1,128}$")):
         validate(TASK, task)
+        me = request.state.member
+        with dash.read() as db:
+            if not team.can_work(db, me, task["project"], task["classification"]):
+                raise HTTPException(403, f"You cannot create {task['classification']} tasks in {task['project']}: "
+                                         "ask a maintainer for access")
         problem = budgets.task_cap_problem(task, max_task_usd)
         if problem:
             raise HTTPException(422, problem)
         if task.get("pipeline") not in (None, pipelines.RESERVED) and not pipelines.exists(store, task["pipeline"]):
             raise HTTPException(422, f"Unknown pipeline {task['pipeline']}: register it with POST /v1/pipelines")
         try:
-            result = store.submit(idempotency_key, task)
+            result = store.submit(idempotency_key, task, member=me["member_id"], inbox=inbox)
         except pipelines.Widening as exc:
             raise HTTPException(422, str(exc)) from None
         dash.sync()
@@ -228,8 +238,9 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     @app.post("/v1/tasks/{task_id}/decisions", dependencies=owner)
     def decide(task_id: str, body: Decision, request: Request):
         dash.before_decision(request, task_id, body.decision)
-        result = store.decide(task_id, body.digest, body.decision)
-        dash.after_decision(task_id, body.digest, body.decision)
+        result = store.decide(task_id, body.digest, body.decision, request.state.member["member_id"])
+        if result["status"] != "awaiting_approval":  # otherwise a second person still has to approve
+            dash.after_decision(task_id, body.digest, body.decision)
         return result
 
     @app.get("/v1/tasks/{task_id}/artifacts", dependencies=owner)

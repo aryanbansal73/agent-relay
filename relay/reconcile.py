@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import control
+from . import control, team
 
 # Actions whose effects stay inside the discarded sandbox. propose_handoff writes project memory.
 SAFE_ACTIONS = frozenset({"read_inputs", "edit_sandbox", "run_scoped_tests", "return_patch", "review_patch"})
@@ -32,7 +32,7 @@ def redispatch(store, db, row, task):
     """Re-plan with every policy check. An identical pair keeps its approval, any change needs a new one."""
     plan = json.loads(row["plan"])
     new = store._route(db, task, row["task_id"])
-    if new == plan:
+    if team.same_plan(new, plan):
         db.execute("UPDATE tasks SET status = 'queued' WHERE task_id = ?", (row["task_id"],))
     else:
         store._assign(db, row["task_id"], task, new, row["version"] + 1)
