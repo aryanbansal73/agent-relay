@@ -35,6 +35,9 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
             ("DISABLE_TELEMETRY".into(), "1".into()),
             ("DISABLE_ERROR_REPORTING".into(), "1".into()),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+            // Claude Code otherwise writes to /tmp/claude-<uid>, which on macOS is the host's
+            // shared /tmp (outside the sandbox's writable paths). /tmp maps to the job's own tmp.
+            ("CLAUDE_CODE_TMPDIR".into(), "/tmp".into()),
         ],
         ro_binds: vec![(binary.clone(), binary)],
         destinations: cfg.destinations(),
@@ -276,7 +279,7 @@ mod tests {
             ["/usr/local/bin/claude", "--bare", "-p", "# Task", "--output-format", "stream-json", "--verbose",
              "--permission-mode", "dontAsk", "--allowedTools", ALLOWED_TOOLS, "--max-budget-usd", "3"]
         );
-        for k in ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "ANTHROPIC_API_KEY"] {
+        for k in ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_TMPDIR", "ANTHROPIC_API_KEY"] {
             assert!(inv.env.iter().any(|(n, _)| n == k), "{k}");
         }
         assert_eq!(inv.destinations[0].to_string(), "api.anthropic.com:443");

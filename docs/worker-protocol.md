@@ -125,7 +125,7 @@ Rank eligible pairs by the position of the adapter in `allowed_adapters`, then p
 
 ### Claude Code (`kind: claude-code`)
 
-Command: `<binary> --bare -p <prompt> --output-format stream-json --verbose --permission-mode dontAsk --allowedTools Read,Edit,Write,Glob,Grep,Bash(python3 -m pytest *) --max-budget-usd <max_cost_usd>`, with `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+Command: `<binary> --bare -p <prompt> --output-format stream-json --verbose --permission-mode dontAsk --allowedTools Read,Edit,Write,Glob,Grep,Bash(python3 -m pytest *) --max-budget-usd <max_cost_usd>`, with `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_TMPDIR=/tmp`.
 
 | Stream line | Becomes |
 | --- | --- |

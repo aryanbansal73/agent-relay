@@ -431,7 +431,7 @@ def test_p3_escape_attempts_fail_inside_and_the_job_is_a_sandbox_violation(
         assert set(report["env_names"]) <= {
             "PATH", "HOME", "LANG", "TMPDIR", "RELAY_JOB", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy",
             "NO_PROXY", "no_proxy", CLAUDE_KEY_ENV, "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "LC_CTYPE", "TRACEPARENT",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_TMPDIR", "LC_CTYPE", "TRACEPARENT",
             *(("__CF_USER_TEXT_ENCODING",) if mac else ())}
         assert decoy.connections == []
         assert (host_socket.connections, host_abstract.connections if host_abstract else 0) == (0, 0)
