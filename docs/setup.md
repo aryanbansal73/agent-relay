@@ -153,6 +153,25 @@ UnifiedPush endpoint (from ntfy or another distributor) with `PUT /v1/mobile/pus
 then pushes a pointer the moment a task needs approval or reaches review. See the
 [backend roadmap](backend-roadmap.md#2-instant-phone-push).
 
+**Instant pushes without the app.** The hub can also send each approval request to ntfy, Telegram
+or Slack. Messages carry only the title, project, agent, spend cap and the approval link, and
+nothing sent back through them counts as approval. Put tokens in files only you can read:
+
+```sh
+python -m relay serve --origin https://relay.your-tailnet.ts.net \
+  --ntfy-url https://ntfy.sh/relay-$(openssl rand -hex 12)            # subscribe to the same topic in the ntfy app
+  # or: --telegram-token-file ~/.config/relay/telegram --telegram-chat-id 123456789
+  # or: --slack-webhook-file ~/.config/relay/slack-webhook
+```
+
+On ntfy.sh the topic name is the only secret, so keep it long and random, or use a self-hosted
+server with `--ntfy-token-file`.
+
+**Keep the hub running.** `python -m relay service -- --worker-listen 100.64.0.5:8766` writes a
+launchd agent on macOS (or a systemd user unit on Linux) that starts `relay serve` with those
+options at login, restarts it if it crashes and logs to `.relay/hub.log`. It prints the one
+command that loads it; stop any hub you started by hand first.
+
 ## 9. Day to day
 
 - **Steer** a running task from its page: a short note such as "don't touch the lockfile". The agent acknowledges it, or the page says the agent cannot take mid-run input.

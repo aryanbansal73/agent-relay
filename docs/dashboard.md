@@ -46,4 +46,4 @@ python -m relay serve --rp-id relay.example.ts.net --origin https://relay.exampl
 
 Approving a task with classification `restricted` is refused from a dashboard session (403): use the approval page. The CLI with the owner token is unchanged.
 
-Known limit: the challenge from the contract does not cover the approve or reject choice, so an attacker who can alter the request in transit could flip it. Serve the hub over TLS to phones.
+The challenge includes the decision, so an approve signature cannot be replayed as a reject or the other way round. Still serve the hub over TLS to phones, so the page and its nonce cannot be tampered with in transit.

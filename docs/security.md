@@ -1,6 +1,6 @@
 # Security design
 
-This is a target design. No controls have been implemented or audited yet. Treat repositories, agent output, retrieved memory and tool responses as untrusted inputs.
+This started as the target design. Most controls below are now implemented and tested against mock agents (see the pairing protocol, worker protocol, dashboard and backend roadmap docs); none has been audited externally. Treat repositories, agent output, retrieved memory and tool responses as untrusted inputs.
 
 ## Trust boundaries
 
