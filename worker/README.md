@@ -45,6 +45,10 @@ Adapter state that must outlive one run, such as a rate limit until its reset or
 
 When `sandbox::probe()` fails, the worker reports `sandbox: none` and does not claim anything.
 
+## macOS
+
+The worker builds and runs on macOS with a Seatbelt sandbox (`src/sandbox/macos.rs`): no reads of your home folder outside the job, writes only in the job's directories, network only through the allowlisting proxy, and a reaper that kills the job if the worker dies. It is weaker than the Linux sandbox (same user, no PID namespace, metadata visible); details and limits are in [docs/worker-protocol.md](../docs/worker-protocol.md#macos-sandbox). `cargo test` runs `tests/sandbox_macos.rs` there, which checks those properties against temporary fixtures. Enrollment uses `/usr/bin/openssl` (LibreSSL) as is; the test CA uses Homebrew's OpenSSL 3 when installed.
+
 ## Enroll on another machine
 
 A worker on another machine talks to the hub's worker listener over mutual TLS with its own device certificate. The protocol is [docs/pairing-protocol.md](../docs/pairing-protocol.md).

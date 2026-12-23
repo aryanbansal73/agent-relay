@@ -72,7 +72,9 @@ Every task gets a **type** (docs, tests, bugfix, review, refactor, feature, inve
 
 ## 6. Add a real worker on the hub machine
 
-Needs Linux with unprivileged user namespaces, Rust and the agent CLIs you want. On Ubuntu 24.04 first run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
+**On a Mac** the worker uses the built-in Seatbelt sandbox (see "macOS sandbox" in the [worker protocol](worker-protocol.md#macos-sandbox) for what it does and does not isolate). You need Rust and the agent CLIs. Build it the same way, point `projects` at a dedicated clone (not the copy you edit), and `relay-worker probe` should print `"sandbox": "os_native"` with `"os": "macos"`.
+
+**On Linux** you need unprivileged user namespaces, Rust and the agent CLIs you want. On Ubuntu 24.04 first run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 
 ```sh
 cargo build --release --manifest-path worker/Cargo.toml
