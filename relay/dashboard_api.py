@@ -312,6 +312,10 @@ class Dashboard:
         def bare():
             return RedirectResponse("/dashboard/", status_code=307)
 
+        @app.get("/")
+        def root():  # the hub's plain address opens the dashboard rather than a 404
+            return RedirectResponse("/dashboard/", status_code=307)
+
         @app.get("/dashboard/")
         def index():
             return page("index.html")
