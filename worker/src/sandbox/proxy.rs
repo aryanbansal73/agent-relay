@@ -388,6 +388,9 @@ mod tests {
         writer.join().unwrap();
     }
 
+    // macOS refuses the excess Unix-socket connects outright (EINVAL once the small listen
+    // backlog is full) instead of queueing them, so this cap is only observable on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn connections_are_capped() {
         let (_d, path) = socket_path("cap");

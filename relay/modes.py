@@ -20,7 +20,7 @@ def eligible(store, db, task, task_id=None):
     return [{
         "worker_id": worker["worker_id"], "adapter": entry["adapter"],
         "reason": (f"{entry['adapter']} on {worker['worker_id']}: allowlist position "
-                   f"{allowed.index(entry['adapter']) + 1}, sandbox {worker.get('sandbox', 'none')}, "
+                   f"{allowed.index(entry['adapter']) + 1}, sandbox {routing.sandbox_label(worker)}, "
                    f"egress {entry.get('egress')}."),
     } for worker, entry in pairs], why
 

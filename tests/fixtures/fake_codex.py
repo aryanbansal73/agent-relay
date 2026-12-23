@@ -21,8 +21,12 @@ import os
 import re
 import subprocess
 import sys
+
 import urllib.error
 import urllib.request
+
+# The job runs in its work directory: /work on Linux, a host path on macOS (no mount namespace).
+WORK = os.getcwd()
 
 VERSION = "0.80.0"
 EXPECTED = ["exec", "--json", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check", "-o", None, None]
@@ -34,7 +38,7 @@ def emit(record):
 
 
 def command(argv, item_id):
-    run = subprocess.run(argv, cwd="/work", capture_output=True, text=True, timeout=120,
+    run = subprocess.run(argv, cwd=WORK, capture_output=True, text=True, timeout=120,
                          env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     emit({"type": "item.completed", "item": {
         "id": item_id, "type": "command_execution", "command": " ".join(argv),

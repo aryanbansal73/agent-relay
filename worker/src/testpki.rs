@@ -4,7 +4,12 @@
 //! routes) closely enough to test the worker side of docs/pairing-protocol.md
 //! without the Python hub.
 
-use crate::identity::OPENSSL;
+/// The test CA needs full OpenSSL (`openssl ca`, -addext). macOS ships LibreSSL as
+/// /usr/bin/openssl, so tests there use Homebrew's OpenSSL 3 when it is installed.
+fn test_openssl() -> &'static str {
+    const BREW: &str = "/opt/homebrew/opt/openssl@3/bin/openssl";
+    if cfg!(target_os = "macos") && std::path::Path::new(BREW).exists() { BREW } else { crate::identity::OPENSSL }
+}
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 pub fn openssl(args: &[&str], cwd: &Path) -> Vec<u8> {
-    let out = Command::new(OPENSSL)
+    let out = Command::new(test_openssl())
         .args(args)
         .current_dir(cwd)
         .env_clear()
@@ -151,7 +156,8 @@ impl Pki {
         let id = random_hex(8);
         let key = format!("{id}.key");
         openssl(&["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", &key], d);
-        let csr = openssl(&["req", "-new", "-key", &key, "-subj", &format!("/CN={cn}"), "-config", "/dev/null"], d);
+        std::fs::write(d.join("req.cnf"), crate::identity::req_config(cn)).unwrap();
+        let csr = openssl(&["req", "-new", "-key", &key, "-subj", &format!("/CN={cn}"), "-config", "req.cnf"], d);
         (std::fs::read_to_string(d.join(key)).unwrap(), String::from_utf8(csr).unwrap())
     }
 

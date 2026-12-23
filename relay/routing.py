@@ -15,6 +15,14 @@ ACCOUNT_SCOPE = "personal"
 HANDOFF_COMMIT = "d9a1dca16e2e4333d780bdc7211de103f9af347e"
 
 
+
+def sandbox_label(worker):
+    """The worker's isolation in words: os_native means namespaces on Linux and Seatbelt on macOS."""
+    kind = worker.get("sandbox", "none")
+    if kind == "os_native":
+        return {"linux": "os_native (Linux namespaces)", "macos": "os_native (macOS Seatbelt)"}.get(worker.get("os"), kind)
+    return kind
+
 def iso(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
 
@@ -185,7 +193,7 @@ def plan(task, fleet=(), limits=(), now=0.0, profiles=None):
         "worker_id": worker_id,
         "adapter": adapter,
         "reason": (f"{adapter} on {worker_id} is the highest-ranked eligible pair: {why}, "
-                   f"sandbox {worker.get('sandbox', 'none')}, egress {entry.get('egress')}. "
+                   f"sandbox {sandbox_label(worker)}, egress {entry.get('egress')}. "
                    f"Classified as {note['kind']} with difficulty {note['difficulty']}, "
                    f"starting at {note['effort']} effort."),
         "routing": note,

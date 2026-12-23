@@ -484,7 +484,8 @@ impl Worker {
 
     fn base_env(&self, egress: bool) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> = vec![
-            ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+            // On macOS, Node and other runtimes usually come from Homebrew.
+            ("PATH".into(), if cfg!(target_os = "macos") { "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" } else { "/usr/local/bin:/usr/bin:/bin" }.into()),
             ("HOME".into(), "/home/agent".into()),
             ("LANG".into(), "C.UTF-8".into()),
             ("TMPDIR".into(), "/tmp".into()),

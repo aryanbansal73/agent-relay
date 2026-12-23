@@ -1,5 +1,6 @@
 //! Roadmap phase 3 sandbox exit tests. They run real namespaces and need
 //! unprivileged user namespaces (or root) and python3 on the host.
+#![cfg(target_os = "linux")]
 
 use relay_worker::sandbox::{self, Destination, Egress, Limits, Running, SandboxSpec};
 use std::io::{BufRead, BufReader, Read, Write};

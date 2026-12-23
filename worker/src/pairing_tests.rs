@@ -451,6 +451,9 @@ fn http_worker(hub: &FakeHub, dir: &Path, sleep: u64) -> Worker {
 }
 
 fn alive(pgid: i32) -> bool {
+    #[cfg(target_os = "macos")]
+    return !crate::testutil::macproc::live_in_group(pgid).is_empty();
+    #[cfg(not(target_os = "macos"))]
     std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { return false };
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
@@ -594,10 +597,13 @@ print(json.dumps({{"search": post(hub, "/v1/memory/search"), "claim": post(hub, 
     };
     let mut running = crate::sandbox::spawn(&spec).expect("spawn sandbox");
     let mut stdout = running.stdout().unwrap();
+    let mut stderr = running.stderr().unwrap();
+    let err_thread = std::thread::spawn(move || { let mut e = String::new(); let _ = stderr.read_to_string(&mut e); e });
     let mut out = String::new();
     stdout.read_to_string(&mut out).unwrap();
     let code = running.wait_timeout(Duration::from_secs(60)).unwrap();
-    assert_eq!(code, Some(0), "{out}");
+    let err = err_thread.join().unwrap();
+    assert_eq!(code, Some(0), "{out}{err}");
     let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{out:?}: {e}"));
     assert_eq!(v["search"], json!([200, {"route": "/v1/memory/search", "worker": WORKER}]), "{v}");
     assert_eq!(v["claim"][0], 403, "non-memory routes are refused by the forwarder: {v}");
@@ -609,6 +615,12 @@ print(json.dumps({{"search": post(hub, "/v1/memory/search"), "claim": post(hub, 
 }
 
 /// LISTEN sockets of another process, from /proc/<pid>/fd and /proc/<pid>/net/tcp{,6}.
+#[cfg(target_os = "macos")]
+fn listeners_of(pid: u32) -> Vec<(std::net::IpAddr, u16)> {
+    crate::testutil::macproc::listeners_of(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn listeners_of(pid: u32) -> Vec<(std::net::IpAddr, u16)> {
     let inodes: std::collections::HashSet<u64> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .map(|d| {

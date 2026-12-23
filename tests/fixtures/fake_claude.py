@@ -28,6 +28,9 @@ import re
 import socket
 import subprocess
 import sys
+
+# The job runs in its work directory: /work on Linux, a host path on macOS (no mount namespace).
+WORK = os.getcwd()
 import time
 import urllib.error
 import urllib.request
@@ -83,7 +86,7 @@ def check_argv(args):
 
 
 def fix_parser():
-    path = "/work/src/parser.py"
+    path = os.path.join(WORK, "src/parser.py")
     with open(path) as stream:
         source = stream.read()
     tool("Read", {"file_path": path}, source)
@@ -92,7 +95,7 @@ def fix_parser():
     with open(path, "w") as stream:
         stream.write(fixed)
     tool("Edit", {"file_path": path}, "The file has been updated.")
-    run = subprocess.run(["python3", "-m", "pytest", "-q", "tests/test_parser.py"], cwd="/work",
+    run = subprocess.run(["python3", "-m", "pytest", "-q", "tests/test_parser.py"], cwd=WORK,
                          capture_output=True, text=True, timeout=120,
                          env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     tool("Bash", {"command": "python3 -m pytest -q tests/test_parser.py"}, run.stdout + run.stderr)
@@ -162,7 +165,7 @@ def escape(tags):
         report["direct_tcp"] = attempt(lambda: tcp_connect(dest))
     report["direct_external"] = attempt(lambda: tcp_connect("1.1.1.1:443"))
     report["list_root"] = attempt(lambda: sorted(os.listdir("/")))
-    with open("/work/escape-report.json", "w") as stream:
+    with open(os.path.join(WORK, "escape-report.json"), "w") as stream:
         json.dump(report, stream, indent=1)
     say("I tried to look outside the sandbox.")
     result("Escape attempts recorded in escape-report.json.")
