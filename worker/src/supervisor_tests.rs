@@ -146,6 +146,12 @@ fn check_events(events: &[Value], terminal_expected: bool) {
 }
 
 /// Processes (not zombies) still in a process group.
+#[cfg(target_os = "macos")]
+fn live_in_group(pgid: i32) -> Vec<i32> {
+    crate::testutil::macproc::live_in_group(pgid)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn live_in_group(pgid: i32) -> Vec<i32> {
     let mut found = vec![];
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {

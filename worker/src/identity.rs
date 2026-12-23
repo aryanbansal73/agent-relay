@@ -158,6 +158,12 @@ pub fn install_renewed(paths: &IdentityPaths, cert_pem: &str) -> Result<(), Stri
 
 // ------------------------------------------------------------- openssl ----
 
+/// A config for `openssl req` that works on OpenSSL and LibreSSL. LibreSSL ignores -subj when
+/// prompt = no, so the CN (a checked slug) is written into the config as well.
+pub(crate) fn req_config(cn: &str) -> String {
+    format!("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = {cn}\n")
+}
+
 fn openssl(args: &[&str]) -> Result<Vec<u8>, String> {
     let out = Command::new(OPENSSL)
         .args(args)
@@ -192,10 +198,16 @@ pub fn generate_key_and_csr(key_path: &Path, worker_id: &str) -> Result<String, 
     written?;
     let key_arg = key_path.to_str().ok_or("the identity path is not UTF-8")?;
     let subject = format!("/CN={worker_id}");
-    let csr = openssl(&["req", "-new", "-key", key_arg, "-subj", &subject, "-sha256", "-config", "/dev/null"])
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(key_path);
-        })?;
+    // A minimal config file instead of /dev/null: LibreSSL (macOS /usr/bin/openssl) insists
+    // on a distinguished_name section even when -subj gives the whole subject.
+    let config = key_path.with_extension("req.cnf");
+    let config_arg = config.to_str().ok_or("the identity path is not UTF-8")?.to_string();
+    let csr = write_new(&config, req_config(worker_id).as_bytes(), 0o600)
+        .and_then(|_| openssl(&["req", "-new", "-key", key_arg, "-subj", &subject, "-sha256", "-config", &config_arg]));
+    let _ = std::fs::remove_file(&config);
+    let csr = csr.inspect_err(|_| {
+        let _ = std::fs::remove_file(key_path);
+    })?;
     let csr = String::from_utf8(csr).map_err(|_| "openssl produced a non-UTF-8 CSR")?;
     // Sanity: the CSR carries our CN and the key's public key.
     let der = csr_der(&csr)?;

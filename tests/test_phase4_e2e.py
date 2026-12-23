@@ -36,9 +36,11 @@ from relay.device_api import create_worker_app
 from relay.gateway import ThreadedGateway, server_context
 from rust_e2e import Hub, Worker, mock, task
 
-pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the worker sandbox is Linux only")
+pytestmark = pytest.mark.skipif(not sys.platform.startswith(("linux", "darwin")), reason="the worker sandbox needs Linux or macOS")
 
-MOCK_AGENT = "/opt/relay/relay/mock_agent.py"
+# macOS has no mount namespace: the agent runs the host copy of the mock agent.
+MOCK_AGENT = (str(Path(__file__).resolve().parents[1] / "relay" / "mock_agent.py") if sys.platform == "darwin"
+              else "/opt/relay/relay/mock_agent.py")
 USAGE = {"source": "client_estimate", "cost_usd": 0}
 
 

@@ -279,3 +279,39 @@ fn checker_accepts_examples_and_rejects_bad_events() {
     bad["result"]["outcome"] = json!("merged");
     assert!(!validate(&event_schema, &bad).is_empty());
 }
+
+/// macOS stand-ins for the /proc readers the tests use on Linux.
+#[cfg(target_os = "macos")]
+pub mod macproc {
+    use std::process::Command;
+
+    /// Live (not zombie) processes in a process group, from `ps`.
+    pub fn live_in_group(pgid: i32) -> Vec<i32> {
+        let out = Command::new("/bin/ps").args(["-A", "-o", "pid=,pgid=,stat="]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                (f.len() == 3 && f[1].parse::<i32>().ok() == Some(pgid) && !f[2].starts_with('Z')).then(|| f[0].parse().ok())?
+            })
+            .collect()
+    }
+
+    /// TCP LISTEN sockets of a process, from `lsof`.
+    pub fn listeners_of(pid: u32) -> Vec<(std::net::IpAddr, u16)> {
+        let out = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN", "-Fn"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix('n'))
+            .filter_map(|addr| {
+                let (host, port) = addr.rsplit_once(':')?;
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                let ip = if host == "*" { std::net::Ipv4Addr::UNSPECIFIED.into() } else { host.parse().ok()? };
+                Some((ip, port.parse().ok()?))
+            })
+            .collect()
+    }
+}

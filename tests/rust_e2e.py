@@ -286,6 +286,13 @@ def build_worker(base):
 def processes_with(marker):
     """Host processes with an argument that starts with `marker`."""
     found = []
+    if sys.platform == "darwin":
+        out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,args="], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            pid, _, args = line.strip().partition(" ")
+            if pid.isdigit() and int(pid) != os.getpid() and any(a.startswith(marker) for a in args.split()):
+                found.append((int(pid), args))
+        return found
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue

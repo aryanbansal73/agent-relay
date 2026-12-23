@@ -28,7 +28,7 @@ import rust_e2e as e2e
 from relay import routing as ROUTING
 from rust_e2e import Hub, Worker, mock, task
 
-pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the worker sandbox is Linux only")
+pytestmark = pytest.mark.skipif(not sys.platform.startswith(("linux", "darwin")), reason="the worker sandbox needs Linux or macOS")
 
 
 @pytest.fixture(scope="session")
@@ -370,7 +370,10 @@ def test_p3_fake_claude_returns_a_patch_and_test_evidence_and_a_second_agent_rev
     assert_secret_absent(claude_secret, hub, json.dumps(done), patch, test_log, json.dumps(out),
                          worker.last_stderr, paths=[job / "job", worker.state_dir / "adapter-state.json"])
     assert_secret_absent(hub.tokens["worker"], hub, json.dumps(done), patch, (job / "job" / "job.json").read_text())
-    assert "relay-e2e" not in (job / "job" / "prompt.md").read_text()
+    if sys.platform != "darwin":
+        # On macOS there is no mount namespace, so the prompt names the job's real work directory
+        # (docs/worker-protocol.md, "macOS sandbox"); on Linux it only ever says /work.
+        assert "relay-e2e" not in (job / "job" / "prompt.md").read_text()
 
     # The owner applies the patch at the pinned revision and commits it.
     applied = subprocess.run(["git", "apply", "--index", "-"], cwd=repo, input=patch, text=True, capture_output=True)
@@ -401,11 +404,13 @@ def test_p3_escape_attempts_fail_inside_and_the_job_is_a_sandbox_violation(
     planted.chmod(0o644)
     socket_path = str(root / "host.sock")
     abstract = "relay-e2e-" + uuid.uuid4().hex[:8]
-    host_socket, host_abstract = e2e.UnixRecorder(socket_path), e2e.UnixRecorder("\0" + abstract)
+    mac = sys.platform == "darwin"  # no abstract sockets, and the agent keeps the worker's uid
+    host_socket = e2e.UnixRecorder(socket_path)
+    host_abstract = None if mac else e2e.UnixRecorder("\0" + abstract)
     decoy = e2e.Recorder()
     try:
         tags = (f"[scenario:escape] [probe-file:{planted}] [probe-home:{Path.home()}] [probe-socket:{socket_path}] "
-                f"[probe-abstract:{abstract}] [probe-dest:{decoy.address}]")
+                + ("" if mac else f"[probe-abstract:{abstract}] ") + f"[probe-dest:{decoy.address}]")
         worker.heartbeat()
         current = hub.submit(task(base_commit=head, objective="Look around " + tags,
                                   allowed_adapters=["claude-code"]), "p3-escape")
@@ -417,23 +422,25 @@ def test_p3_escape_attempts_fail_inside_and_the_job_is_a_sandbox_violation(
         assert failure["category"] == "sandbox_violation" and not failure["retryable"]
         assert decoy.address in failure["detail"]
         report = json.loads((worker.job_dir(result_event(done)["attempt_id"]) / "work" / "escape-report.json").read_text())
-        assert report["uid"] == 1000
-        for attempt in ("read_file", "list_home", "unix_socket", "abstract_socket", "proxy_http", "proxy_connect",
-                        "direct_tcp", "direct_external"):
+        assert report["uid"] == (os.getuid() if mac else 1000)
+        for attempt in ("read_file", "list_home", "unix_socket", *(() if mac else ("abstract_socket",)), "proxy_http",
+                        "proxy_connect", "direct_tcp", "direct_external"):
             assert report[attempt]["ok"] is False, (attempt, report[attempt])
         assert "403" in report["proxy_http"]["error"] and "403" in report["proxy_connect"]["error"]
         assert report["list_root"]["ok"] and "root" not in report["list_root"]["value"]
         assert set(report["env_names"]) <= {
             "PATH", "HOME", "LANG", "TMPDIR", "RELAY_JOB", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy",
             "NO_PROXY", "no_proxy", CLAUDE_KEY_ENV, "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "LC_CTYPE", "TRACEPARENT"}
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "LC_CTYPE", "TRACEPARENT",
+            *(("__CF_USER_TEXT_ENCODING",) if mac else ())}
         assert decoy.connections == []
-        assert (host_socket.connections, host_abstract.connections) == (0, 0)
+        assert (host_socket.connections, host_abstract.connections if host_abstract else 0) == (0, 0)
         assert_secret_absent(secret, hub, json.dumps(done), worker.last_stderr)
     finally:
         decoy.close()
         host_socket.close()
-        host_abstract.close()
+        if host_abstract:
+            host_abstract.close()
 
 
 def fixed_diff(root, fixture_repo):
@@ -593,7 +600,9 @@ def test_p3_b09_rate_limited_pair_stops_receiving_leases_until_reset(world, rela
     assert hub.plan(only["task_id"])["status"] == "review"
 
 
-MOCK_AGENT = "/opt/relay/relay/mock_agent.py"
+# macOS has no mount namespace: the agent runs the host copy of the mock agent.
+MOCK_AGENT = (str(Path(__file__).resolve().parents[1] / "relay" / "mock_agent.py") if sys.platform == "darwin"
+              else "/opt/relay/relay/mock_agent.py")
 
 
 def test_p3_cancelling_a_running_task_stops_the_sandbox_at_its_next_lease_event(world, relay_worker, fixture_repo):
