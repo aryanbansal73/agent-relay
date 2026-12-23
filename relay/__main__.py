@@ -148,6 +148,8 @@ def main():
     serve_parser.add_argument("--telegram-token-file", type=Path, help="file holding a Telegram bot token")
     serve_parser.add_argument("--telegram-chat-id", help="Telegram chat that receives approval pointers")
     serve_parser.add_argument("--slack-webhook-file", type=Path, help="file holding a Slack incoming webhook URL")
+    service = commands.add_parser("service", help="write a launchd (macOS) or systemd (Linux) service that keeps the hub running")
+    service.add_argument("serve_args", nargs=argparse.REMAINDER, help="serve options after --, e.g. -- --worker-listen")
     dashboard = commands.add_parser("dashboard", help="print a one-time dashboard login URL")
     dashboard.add_argument("--origin", help="origin to print in the URL (default http://127.0.0.1:PORT)")
     commands.add_parser("pair").add_argument("worker_id")
@@ -220,6 +222,10 @@ def main():
         serve(args, app)
         return
 
+    if args.command == "service":
+        from . import service as service_module
+        service_module.main(args)
+        return
     if args.command == "dashboard":
         from .sessions import Db, dashboard_db_path, issue_login_code
         if not (state / "hub.sqlite").exists():

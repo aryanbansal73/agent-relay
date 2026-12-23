@@ -1,6 +1,6 @@
 # Backend roadmap
 
-Status: accepted 2026-12-23. Steps 1 to 3 are implemented; the rest are planned.
+Status: accepted 2026-12-23. Steps 1 to 3 and 9 are implemented; the rest are planned.
 
 Agent Relay serves one owner with a handful of machines. One hub process handles that load, and
 the core flow (plan, approve the exact digest, lease, run) is safest as one transaction in one
@@ -20,7 +20,7 @@ Priority is value to the owner divided by effort and risk.
 | 6 | One storage layer, then a Postgres option | One transaction across tasks, devices and memory, real backups, many workers at once | Large | Planned |
 | 7 | OpenTelemetry export | Traces and cost per agent and effort level in Grafana or similar; data for smarter routing | Medium | Planned |
 | 8 | macOS sandbox (one VM per job) | Lets a Mac run code tasks safely; today Mac workers get no code work | Large | Planned |
-| 9 | Hosted hub on an always-on box over Tailscale | Keeps running when the laptop sleeps | Small (docs, service files) | Planned |
+| 9 | Hosted hub on an always-on box over Tailscale | Keeps running when the laptop sleeps | Small (docs, service files) | Done (`relay service`) |
 
 ## 1. Live updates stream
 
@@ -64,6 +64,19 @@ anything else, and it logs every certificate it issues to `.relay/signer.log`.
 Start it before the hub and run the hub with `--signer .relay/signer.sock`. The hub then never
 opens the CA key. Run the signer as a different OS user (and give that user alone read access to
 `ca/`) to get the full benefit. Without `--signer` the hub keeps today's in-process CA.
+
+Chat channels sit beside phone push: `--ntfy-url`, `--telegram-token-file` with
+`--telegram-chat-id`, and `--slack-webhook-file` send each approval request as a short pointer
+(title, project, agent, spend cap, link). They read nothing back. Tokens come from files so they
+never show in the process list or shell history.
+
+## 9. Always-on hub
+
+`python -m relay service [-- SERVE OPTIONS]` writes `~/Library/LaunchAgents/dev.agentrelay.hub.plist`
+on macOS or `~/.config/systemd/user/agent-relay-hub.service` on Linux. Either starts `relay serve`
+from this checkout at login, restarts it after a crash (not after a clean stop), sets umask 077 and
+logs to `STATE/hub.log`. It writes the file and prints the load command; it starts nothing itself.
+On an always-on Mac mini or Linux box on your tailnet, this is the whole deployment.
 
 ## Later steps
 
