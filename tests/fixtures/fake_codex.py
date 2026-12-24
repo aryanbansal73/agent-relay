@@ -31,6 +31,9 @@ WORK = os.getcwd()
 VERSION = "0.80.0"
 EXPECTED = ["exec", "--json", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check", "-o", None, None]
 
+LOGIN_FLAGS = ["-c", "analytics.enabled=false", "-c", 'otel.metrics_exporter="none"', "-c", "check_for_update_on_startup=false",
+               "-c", 'cli_auth_credentials_store="file"', "--disable", "apps"]
+
 
 def emit(record):
     sys.stdout.write(json.dumps(record) + "\n")
@@ -100,6 +103,13 @@ def main():
     if args == ["--version"]:
         print(f"codex-cli {VERSION}")
         return 0
+    auth = os.path.join(os.environ.get("CODEX_HOME", ""), "auth.json")
+    login = json.load(open(auth)) if os.path.isfile(auth) else None
+    if login and args[8:8 + len(LOGIN_FLAGS)] != LOGIN_FLAGS:
+        emit({"type": "error", "message": f"fake codex: unexpected sign-in flags {args!r}"})
+        return 1
+    if login:
+        args = args[:8] + args[8 + len(LOGIN_FLAGS):]
     if len(args) != len(EXPECTED) or any(w is not None and a != w for a, w in zip(args, EXPECTED)):
         emit({"type": "error", "message": f"fake codex: unexpected invocation {args!r}"})
         return 1
@@ -107,7 +117,11 @@ def main():
     tags = dict(re.findall(r"\[([a-z][a-z-]*):([^\]]*)\]", prompt))
     emit({"type": "thread.started", "thread_id": "fake-thread-0001"})
     emit({"type": "turn.started"})
-    if not os.environ.get("OPENAI_API_KEY"):
+    if login:  # renew the tokens, as the real CLI does while it runs
+        login["tokens"]["refresh_token"] = login["tokens"]["refresh_token"] + "-renewed"
+        with open(auth, "w") as stream:
+            json.dump(login, stream)
+    elif not os.environ.get("OPENAI_API_KEY"):
         emit({"type": "turn.failed", "error": {"message": "401 Unauthorized: invalid api key"}})
         return 1
     scenario = tags.get("scenario", "review")

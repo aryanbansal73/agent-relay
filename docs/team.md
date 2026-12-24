@@ -30,7 +30,8 @@ A project is private until you open it to the org. Standard work is visible to e
 ## Machines and accounts
 
 - A machine belongs to whoever paired it. It runs other people's tasks only while its owner shares it, and only with a sandbox.
-- A login counts as **personal** until the machine's owner marks it as an org key or team plan. Personal logins run only their owner's tasks. If the login on the machine changes, it counts as personal again.
+- A login counts as **personal** until the machine's owner marks it as an org API key. Personal logins run only their owner's tasks. If the login on the machine changes, it counts as personal again.
+- A Claude or ChatGPT [subscription](subscriptions.md) is always personal: the hub refuses to mark it as an org account.
 - The hub cannot verify what kind of account a login is. It relies on the machine's owner to say so.
 - Work goes only to machines whose owner may see that project and data class.
 - Pulling a machine out plans the waiting tasks again. It can also stop the ones running.

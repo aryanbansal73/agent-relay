@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from . import budgets, effort
 
 HEARTBEAT_TTL = 30
+STOPPED = 365 * 24 * 3600  # a stop with no end time: shown without one
 MOCK_WORKER = {
     "worker_id": "local-mock", "sandbox": "none", "slots": None,
     "tools": ["git", "python"], "projects": ["parser-demo", "parser-alt"],
@@ -62,6 +63,8 @@ def _pair_problem(worker, entry, limits, now):
     name = f"{worker['worker_id']}/{entry['adapter']}"
     limit = next((item for item in limits if item["until"] > now
                   and (item["worker_id"], item["adapter"]) == (worker["worker_id"], entry["adapter"])), None)
+    if limit and limit["until"] - now >= STOPPED:
+        return f"{name} is stopped ({limit['reason']})", True
     if limit:
         return f"{name} is rate limited until {iso(limit['until'])} ({limit['reason']})", True
     if entry.get("state") != "ready":
@@ -107,10 +110,12 @@ def _profile(task, profiles):
     return effort.classify(task, profile), profile
 
 
-def evaluate(task, fleet, limits, now, profiles=None):
+def evaluate(task, fleet, limits, now, profiles=None, load=None):
     """Return (ranked eligible pairs, reason when none). Each pair is (worker, adapter entry).
 
     The owner profile for the task's kind re-orders pairs that passed every check; it never adds one.
+    `load` ({pair: sort key}, relay.accounts) then puts the least busy subscription first. When every
+    eligible pair is a subscription it goes before the allowlist order, so all of them get work.
     """
     limits = list(limits)
     workers = candidates(fleet, now)
@@ -166,8 +171,11 @@ def evaluate(task, fleet, limits, now, profiles=None):
         return [], reason
     prefer = _profile(task, profiles)[1].get("prefer") or []
     rank = lambda a: prefer.index(a) if a in prefer else len(prefer)  # noqa: E731
-    eligible.sort(key=lambda pair: (rank(pair[1]["adapter"]), allowed.index(pair[1]["adapter"]),
-                                    _mock(pair[0]), pair[0]["worker_id"]))
+    load = load or {}
+    busy = lambda w, e: load.get((w["worker_id"], e["adapter"]), ())  # noqa: E731
+    balance = all((w["worker_id"], e["adapter"]) in load for w, e in eligible)
+    eligible.sort(key=lambda pair: (rank(pair[1]["adapter"]), busy(*pair) if balance else (),
+                                    allowed.index(pair[1]["adapter"]), _mock(pair[0]), busy(*pair), pair[0]["worker_id"]))
     return eligible, None
 
 
@@ -178,9 +186,9 @@ def routing_note(task, adapter, profiles=None):
     return dict(classification, **({"model": model} if model else {}))
 
 
-def plan(task, fleet=(), limits=(), now=0.0, profiles=None):
+def plan(task, fleet=(), limits=(), now=0.0, profiles=None, load=None):
     """Pick the highest-ranked eligible (worker, adapter) pair or explain the first failing check."""
-    eligible, reason = evaluate(task, fleet, limits, now, profiles)
+    eligible, reason = evaluate(task, fleet, limits, now, profiles, load)
     if not eligible:
         return _excluded(reason)
     worker, entry = eligible[0]
@@ -189,6 +197,8 @@ def plan(task, fleet=(), limits=(), now=0.0, profiles=None):
     note = routing_note(task, adapter, profiles)
     prefer = _profile(task, profiles)[1].get("prefer") or []
     why = (f"{note['kind']} profile prefers {adapter}" if adapter in prefer else f"allowlist position {position}")
+    if (worker_id, adapter) in (load or {}) and len(eligible) > 1:
+        why += f", least busy subscription {entry['account_alias']}"
     return {
         "worker_id": worker_id,
         "adapter": adapter,

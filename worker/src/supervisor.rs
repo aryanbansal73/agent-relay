@@ -311,6 +311,9 @@ impl Worker {
                 m.insert("version".into(), json!(version));
                 m.insert("account_alias".into(), json!(a.account_alias));
                 m.insert("egress".into(), json!(a.egress_label()));
+                if a.is_subscription() {
+                    m.insert("login".into(), json!("subscription"));
+                }
                 m.insert("state".into(), json!(state));
                 if let Some(q) = quota {
                     m.insert("quota".into(), q);
@@ -445,6 +448,9 @@ impl Worker {
         }
         for d in &inv.home_dirs {
             let _ = std::fs::create_dir_all(home.join(d));
+        }
+        for (rel, text) in &inv.home_files {
+            crate::identity::write_atomic(&home.join(rel), text.as_bytes(), 0o600)?;
         }
 
         let checkout = self.config.projects.get(&task.project).and_then(|p| p.checkout.clone());
@@ -613,8 +619,11 @@ impl Worker {
                 return;
             }
         };
-        if let Some((_, secret)) = &credential {
+        if let Some((name, secret)) = &credential {
             self.redactor.add(secret);
+            if name == adapters::codex::LOGIN_ENV {
+                adapters::codex::secrets(secret).iter().for_each(|s| self.redactor.add(s));
+            }
         }
         // Memory access: in HTTP mode the agent reaches the hub through the
         // egress proxy; in mutual TLS mode it reaches a loopback forwarder
@@ -730,7 +739,7 @@ impl Worker {
             host_gid: gid,
             init_exe: None,
         };
-        drop(credential);
+        let login = credential.filter(|(name, _)| name == adapters::codex::LOGIN_ENV).map(|(_, text)| text);
 
         let wall = Duration::from_secs(task.limits.wall_seconds);
         // Stop early enough that the timeout report reaches the hub before the
@@ -788,6 +797,9 @@ impl Worker {
             summary.absorb(&item);
         }
         drop(job);
+        if let Some(before) = login {
+            self.keep_renewed_login(adapter, &before, &home);
+        }
 
         match end {
             RunEnd::LeaseGone => {
@@ -1099,6 +1111,19 @@ impl Worker {
         let _ = job.wait_timeout(grace);
         job.kill();
         let _ = job.wait_timeout(Duration::from_secs(5));
+    }
+
+    /// Save tokens Codex renewed during the job, before anything about the job is reported.
+    fn keep_renewed_login(&self, adapter: &AdapterConfig, before: &str, home: &Path) {
+        use adapters::codex;
+        let Some(bytes) = util::read_untrusted_file(home, Path::new(codex::AUTH_FILE), codex::MAX_AUTH_BYTES) else { return };
+        let Some(after) = codex::renewed(before, &String::from_utf8_lossy(&bytes)) else { return };
+        codex::secrets(&after).iter().for_each(|s| self.redactor.add(s));
+        if let Some(cred) = &adapter.credential {
+            if let Err(e) = crate::identity::write_atomic(&cred.file, after.as_bytes(), 0o600) {
+                self.log(&format!("cannot save the renewed sign-in for {}: {e}", adapter.adapter));
+            }
+        }
     }
 
     fn record_failure_state(&self, adapter: &AdapterConfig, f: &Failure) {

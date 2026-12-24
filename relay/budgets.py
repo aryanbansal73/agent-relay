@@ -41,7 +41,7 @@ def cap_problem(task, worker, entry):
     cost = task.get("limits", {}).get("max_cost_usd", 0)
     name = f"{worker['worker_id']}/{entry['adapter']}"
     if cost > 0:
-        if entry["adapter"] in HARD_CAP_ADAPTERS:
+        if entry["adapter"] in HARD_CAP_ADAPTERS or entry.get("login") == "subscription":  # a plan, not metered spend
             return None
         return f"{name} cannot enforce a hard budget cap (max_cost_usd is {cost:g})"
     return f"{name} cannot enforce a hard budget cap of 0: only local and mock adapters run with no spend"

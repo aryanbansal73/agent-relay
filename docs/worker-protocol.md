@@ -11,6 +11,7 @@ All worker routes use the worker bearer token. Owner routes use the owner token.
 Body: a [worker heartbeat](../schemas/worker-capabilities.schema.json). The hub validates it against the schema.
 
 - `worker_id` must be a slug and must not be `local-mock`, which is the built-in Python mock worker.
+- An adapter entry may carry `login: "subscription"` when it runs on a signed-in plan. The hub then treats every machine with the same owner, adapter and `account_alias` as one account: see [Many machines on subscriptions](subscriptions.md).
 - The hub stores the latest heartbeat per worker with its receive time. A worker is *live* for 30 seconds after its last heartbeat (`HEARTBEAT_TTL`).
 - A worker whose `sandbox` is missing or `none` is recorded but never eligible. Unsupported isolation blocks dispatch.
 - Adapter `state` other than `ready` makes that pair ineligible. `rate_limited` with `quota.resets_at` also records a limit until that time.

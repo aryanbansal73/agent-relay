@@ -9,7 +9,7 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import budgets, control, effort, modes, pipelines, policies, profiles, reconcile, routing, steering, team
+from . import accounts, budgets, control, effort, modes, pipelines, policies, profiles, reconcile, routing, steering, team
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 4
@@ -158,6 +158,7 @@ class Store:
             pipelines.ensure(db)  # IF NOT EXISTS tables: no schema-version bump
             profiles.ensure(db)
             team.ensure(db, self._now())
+            accounts.ensure(db)
             db.execute("CREATE TABLE IF NOT EXISTS effort_rungs (task_id TEXT PRIMARY KEY, rung INTEGER NOT NULL)")
 
     def close(self):
@@ -223,7 +224,8 @@ class Store:
                    for hb, _ in self._fleet_for(db, task, claimant)[0])
 
     def _limits(self, db):
-        return [dict(row) for row in db.execute("SELECT * FROM adapter_limits")]
+        rows = [dict(row) for row in db.execute("SELECT * FROM adapter_limits")]
+        return accounts.shared_limits(db, rows, self._now())
 
     def _route(self, db, task, task_id=None):
         claimant = team.entry(db, task_id)["claimed_by"]
@@ -237,7 +239,8 @@ class Store:
             if why:
                 return {"worker_id": None, "adapter": None, "reason": why}
         fleet, notes = self._fleet_for(db, task, claimant)
-        plan = routing.plan(task, fleet, self._limits(db), self._now(), profiles.load(db))
+        plan = routing.plan(task, fleet, self._limits(db), self._now(), profiles.load(db),
+                            accounts.load(db, self._now(), task_id))
         if plan["worker_id"] is None:
             return dict(plan, reason=plan["reason"] + " In the pool: " + "; ".join(notes) + ".") if notes else plan
         return self._with_context(db, plan, task, task_id)
@@ -296,6 +299,7 @@ class Store:
             return
         # Expired leases turn uncertain; safe tasks with attempts left are re-planned (phase 4).
         reconcile.sweep(self, db)
+        accounts.move_waiting(self, db)
         rows = db.execute("""
             SELECT task_id, task, plan, version FROM tasks
             WHERE status = 'queued' AND worker_id IS NULL ORDER BY rowid
@@ -320,6 +324,7 @@ class Store:
                 INSERT INTO workers VALUES (?, ?, ?) ON CONFLICT (worker_id)
                 DO UPDATE SET heartbeat = excluded.heartbeat, received = excluded.received
             """, (worker_id, _json(heartbeat), self._now()))
+            held = {item["adapter"] for item in self._active_limits(db, worker_id)}
             for entry in heartbeat["adapters"]:
                 resets = entry.get("quota", {}).get("resets_at")
                 if entry["state"] == "ready":
@@ -332,6 +337,8 @@ class Store:
                 if entry["state"] == "rate_limited" and resets:
                     self._limit(db, worker_id, entry["adapter"], routing.epoch(resets),
                                 f"heartbeat reported rate_limited ({entry['quota']['source']})")
+                    if entry["adapter"] not in held:  # the first report of this limit, not every heartbeat
+                        accounts.hit(db, worker_id, entry["adapter"], self._now())
             self._refresh(db)
             return self._active_limits(db, worker_id)
 
@@ -441,6 +448,7 @@ class Store:
                 continue
             waiting = budgets.claim_refusal(db, team.project_cap(db, self.max_project_usd_per_day, task["project"]),
                                             task, everyone, worker_id, plan["adapter"], now)
+            waiting = waiting or accounts.busy(db, worker_id, plan["adapter"], now)
             waiting = waiting or team.budget_refusal(db, task, row["task_id"], everyone, worker_id, plan["adapter"], now)
             db.execute("UPDATE tasks SET waiting = ? WHERE task_id = ?", (waiting, row["task_id"]))
             if waiting is None:
@@ -581,6 +589,7 @@ class Store:
         elif category == "auth_failed":
             self._limit(db, worker_id, plan["adapter"], now + AUTH_FAILED_BACKOFF,
                         f"auth_failed on attempt {row['attempt_id']}")
+        accounts.failed(db, worker_id, plan["adapter"], failure, now)
         retry = (self._routed and failure["retryable"]
                  and row["attempts"] < task["limits"]["max_attempts"]
                  and (category == "rate_limited"

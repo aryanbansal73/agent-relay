@@ -621,7 +621,7 @@ function openAddMachine() {
 // ---------------------------------------------------------------- agents
 
 async function agentsView() {
-  const [f, p] = await Promise.all([fleet(true), profiles(true)]);
+  const [f, p, subs] = await Promise.all([fleet(true), profiles(true), rank() < 1 ? [] : api("GET", "/v1/accounts").catch(() => [])]);
   const byAdapter = new Map();
   for (const w of f.workers || []) {
     for (const a of w.adapters || []) {
@@ -646,12 +646,25 @@ async function agentsView() {
     pageHead("Agents", "The coding agents your machines offer. Routing profiles decide which one gets each type of task."),
     card(null, null, null, table(["Agent", "Availability", "Machines", "First choice for", "Models"], rows, null,
       "No agents", "Machines report their agents in each heartbeat.")),
+    subs.length ? subscriptionsCard(subs) : null,
     rank() < 2 ? null : card("Usage limits", "Agents the hub is holding back after a rate limit or a failed sign-in", limits.length
       ? button("Clear all", () => api("DELETE", "/v1/limits"), "small") : null,
     table(["Agent", "Machine", "Until", "Reason", " "], limits.map((l) => [l.adapter, l.worker_id, ago(l.until), l.reason,
       el("div", { class: "right" }, button("Clear", () => api("DELETE", `/v1/limits?worker_id=${encodeURIComponent(l.worker_id)}&adapter=${encodeURIComponent(l.adapter)}`), "small"))]),
     null, "No limits", "Every agent can take work.")),
   ];
+}
+const HEALTH = { ok: ["ok", "Healthy"], slowed: ["warn", "Slowed down"], limited: ["warn", "At its limit"], stopped: ["bad", "Stopped"] };
+function subscriptionsCard(subs) {
+  return card("Subscriptions", "Each task goes to the least busy subscription. Machines signed in to the same plan share its limits.", null,
+    table(["Account", "Health", "Machines", "Tasks now", "Last 5 hours", " "], subs.map((s) => [
+      [el("div", { class: "primary" }, s.account_alias), el("div", { class: "secondary" }, s.adapter)],
+      [chip(HEALTH[s.state][1], HEALTH[s.state][0]), el("div", { class: "secondary" }, s.state === "limited" ? `Resets ${ago(s.until)}`
+        : s.state === "slowed" ? "One task at a time for a day after a limit" : s.state === "stopped" ? "The provider suspended an account" : "")],
+      s.machines.map((m) => chip(m)), `${s.running} running, ${s.waiting} waiting`,
+      `${s.runs_5h} ${s.runs_5h === 1 ? "run" : "runs"}, ${s.tokens_5h.toLocaleString()} tokens`,
+      s.state === "stopped" && s.mine ? el("div", { class: "right" }, button("Resume", () => api("POST", `/v1/accounts/${encodeURIComponent(s.adapter)}/resume`), "small")) : ""]),
+    null, "No subscriptions"));
 }
 const AGENT_NOTES = {
   "claude-code": "Claude Code, headless. Takes --effort and --model.",

@@ -2,7 +2,7 @@
 
 import json
 
-from . import pipelines, profiles, routing, team
+from . import accounts, pipelines, profiles, routing, team
 
 MANUAL_WAIT = {
     "worker_id": None, "adapter": None,
@@ -19,7 +19,8 @@ def eligible(store, db, task, task_id=None):
     if excluded:
         return [], excluded
     fleet, notes = store._fleet_for(db, task, claimant)
-    pairs, why = routing.evaluate(task, fleet, store._limits(db), store._now(), profiles.load(db))
+    pairs, why = routing.evaluate(task, fleet, store._limits(db), store._now(), profiles.load(db),
+                                  accounts.load(db, store._now(), task_id))
     if why and notes:
         why += " In the pool: " + "; ".join(notes) + "."
     allowed = task["allowed_adapters"]

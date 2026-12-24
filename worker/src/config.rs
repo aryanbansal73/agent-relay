@@ -194,12 +194,27 @@ impl AdapterConfig {
         })
     }
 
+    /// Whether this adapter runs on a signed-in plan rather than an API key.
+    pub fn is_subscription(&self) -> bool {
+        use crate::adapters::{claude, codex};
+        self.credential.as_ref().is_some_and(|c| match self.kind {
+            AdapterKind::ClaudeCode => c.env == claude::OAUTH_ENV,
+            AdapterKind::Codex => c.env == codex::LOGIN_ENV,
+            _ => false,
+        })
+    }
+
     /// Read the credential file. Returns (env name, secret). The error never
     /// includes file contents.
     pub fn read_credential(&self) -> Result<Option<(String, String)>, String> {
         let Some(cred) = &self.credential else { return Ok(None) };
         let raw = std::fs::read_to_string(&cred.file)
             .map_err(|e| format!("credential file for {} is unreadable: {}", self.adapter, e.kind()))?;
+        if cred.env == crate::adapters::codex::LOGIN_ENV {
+            let login = crate::adapters::codex::login(&raw)
+                .ok_or_else(|| format!("credential file for {} is not a ChatGPT sign-in (auth.json)", self.adapter))?;
+            return Ok(Some((cred.env.clone(), login)));
+        }
         let secret = raw.trim().to_string();
         if secret.len() < 8 {
             return Err(format!("credential file for {} is empty or too short", self.adapter));
@@ -339,6 +354,10 @@ impl Config {
                 return Err(format!("adapter {} is configured more than once", adapter.adapter));
             }
             validate_adapter(adapter)?;
+            // Two jobs renewing one sign-in at once would invalidate each other's tokens.
+            if self.slots > 1 && adapter.kind == AdapterKind::Codex && adapter.is_subscription() {
+                return Err(format!("adapter {}: a ChatGPT sign-in runs one job at a time, so slots must be 1", adapter.adapter));
+            }
         }
         Ok(())
     }
@@ -561,6 +580,10 @@ pub(crate) mod tests {
             ("root", Box::new(|v| v["sandbox"]["host_uid"] = 0.into())),
             ("not allowed", Box::new(|v| v["sandbox"]["ro_paths"] = serde_json::json!(["/home"]))),
             ("slots", Box::new(|v| v["slots"] = 0.into())),
+            ("one job at a time", Box::new(|v| {
+                v["slots"] = 2.into();
+                v["adapters"][1]["credential"]["env"] = "CODEX_AUTH_JSON".into();
+            })),
             ("model is required", Box::new(|v| v["adapters"][2].as_object_mut().unwrap().remove("model").map(|_| ()).unwrap())),
         ];
         for (want, edit) in cases {

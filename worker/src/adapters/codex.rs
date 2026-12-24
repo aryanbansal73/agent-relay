@@ -8,6 +8,38 @@ use std::path::PathBuf;
 /// Inside the sandbox. /job is read-only, so the last message goes to $HOME.
 pub const LAST_MESSAGE: &str = "/home/agent/last-message.txt";
 
+/// Marks a credential file as the `auth.json` of a ChatGPT sign-in. It becomes a file in the job's
+/// CODEX_HOME, never an environment variable.
+pub const LOGIN_ENV: &str = "CODEX_AUTH_JSON";
+/// Where that file goes, relative to the job's home.
+pub const AUTH_FILE: &str = ".codex/auth.json";
+pub const MAX_AUTH_BYTES: usize = 64 * 1024;
+
+/// A ChatGPT sign-in as one line of JSON, or None when `text` is not one.
+pub fn login(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    ["access_token", "refresh_token", "account_id"].iter().all(|k| token(&v, k).is_some()).then(|| v.to_string())
+}
+
+fn token<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get("tokens")?.get(key)?.as_str().filter(|s| !s.is_empty())
+}
+
+/// The secrets inside a sign-in, for redaction.
+pub fn secrets(login: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(login).unwrap_or_default();
+    ["access_token", "refresh_token", "id_token"].iter().filter_map(|k| token(&v, k)).map(str::to_string).collect()
+}
+
+/// Codex renews its tokens as it runs, and a used refresh token stops working, so the renewed
+/// sign-in must be kept. The file was in the agent's reach: it only counts for the same account.
+pub fn renewed(before: &str, after: &str) -> Option<String> {
+    let after = login(after)?;
+    let (old, new): (Value, Value) = (serde_json::from_str(before).ok()?, serde_json::from_str(&after).ok()?);
+    let same_account = token(&old, "account_id") == token(&new, "account_id");
+    (same_account && old.get("tokens") != new.get("tokens")).then_some(after)
+}
+
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     let binary = cfg.binary.clone().unwrap_or_default();
     let mut argv = vec![
@@ -21,6 +53,15 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
         "-o".into(),
         LAST_MESSAGE.into(),
     ];
+    let login = ctx.credential.as_ref().filter(|(name, _)| name == LOGIN_ENV).map(|(_, text)| text.clone());
+    if login.is_some() {
+        // Nothing but the plan's own hosts: a refused destination fails the job.
+        for setting in ["analytics.enabled=false", "otel.metrics_exporter=\"none\"", "check_for_update_on_startup=false",
+                        "cli_auth_credentials_store=\"file\""] {
+            argv.extend(["-c".into(), setting.into()]);
+        }
+        argv.extend(["--disable".into(), "apps".into()]);
+    }
     if let Some(effort) = ctx.effort {
         // Codex has no `max`; its highest documented level is `xhigh`.
         let level = if effort == "max" { "xhigh" } else { effort };
@@ -37,6 +78,7 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
         destinations: cfg.destinations(),
         report_file: Some(PathBuf::from("last-message.txt")),
         home_dirs: vec![PathBuf::from(".codex")],
+        home_files: login.map(|text| (PathBuf::from(AUTH_FILE), text)).into_iter().collect(),
     }
 }
 
@@ -193,6 +235,35 @@ mod tests {
              "--skip-git-repo-check", "-o", LAST_MESSAGE, "# Task"]
         );
         assert!(inv.env.contains(&("CODEX_HOME".into(), "/home/agent/.codex".into())));
+    }
+
+    fn auth(account: &str, refresh: &str) -> String {
+        serde_json::json!({"auth_mode": "chatgpt", "OPENAI_API_KEY": null, "last_refresh": "2026-12-24T00:00:00Z",
+            "tokens": {"id_token": "id-secret", "access_token": "access-secret", "refresh_token": refresh, "account_id": account}}).to_string()
+    }
+
+    #[test]
+    fn a_chatgpt_login_becomes_a_file_and_never_an_environment_variable() {
+        let mut cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[1].clone();
+        cfg.credential.as_mut().unwrap().env = LOGIN_ENV.into();
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((LOGIN_ENV.into(), auth("acc", "r1"))), memory_hub: None, effort: None, model: None };
+        let inv = crate::adapters::invocation(&cfg, &ctx);
+        assert_eq!(inv.home_files, [(PathBuf::from(AUTH_FILE), auth("acc", "r1"))]);
+        assert!(!inv.env.iter().any(|(k, v)| k == LOGIN_ENV || v.contains("secret")));
+        assert!(!inv.argv.iter().any(|a| a.contains("secret")));
+        assert_eq!(inv.argv.last().unwrap(), "# Task");
+    }
+
+    #[test]
+    fn a_renewed_login_is_kept_only_for_the_same_account() {
+        let old = auth("acc", "r1");
+        assert_eq!(renewed(&old, &auth("acc", "r2")), login(&auth("acc", "r2")));
+        assert_eq!(renewed(&old, &old), None);
+        assert_eq!(renewed(&old, &auth("other", "r2")), None);
+        for bad in ["", "{}", "not json", r#"{"tokens":{"access_token":"a"}}"#] {
+            assert_eq!(renewed(&old, bad), None);
+        }
+        assert_eq!(secrets(&old), ["access-secret", "r1", "id-secret"]);
     }
 
     #[test]

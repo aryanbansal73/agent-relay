@@ -326,6 +326,7 @@ function poolCard(pool) {
     table(["Machine", "Owner", "Accounts", "For others today", "Shared"], pool.map((d) => [
       el("span", { class: "primary" }, d.worker_id), nameOf(d.owner_id),
       d.adapters.length ? d.adapters.map((a) => el("div", { class: "nowrap" }, `${a.adapter} · ${a.account_alias || "?"} `, a.account === "local" ? chip("local model", "ok")
+        : a.login === "subscription" ? chip("subscription: owner's tasks only")
         : d.mine ? picker([["personal", "Personal: my tasks only"], ["org", "Org key or team plan"]], a.account,
           (v, e) => { e.target.blur(); act("Account", () => api("PUT", `/v1/pool/${encodeURIComponent(d.worker_id)}/accounts/${encodeURIComponent(a.adapter)}`, { account_alias: a.account_alias, kind: v }))(); })
           : chip(a.account === "org" ? "org" : "personal", a.account === "org" ? "ok" : ""))) : el("span", { class: "muted" }, "Not seen yet"),
@@ -371,12 +372,13 @@ function profileCard() {
 // ---------------------------------------------------------------- notifications and signing in
 
 const NOTICE = { handoff: "handed you", mention: "mentioned you on", review_requested: "asked you to review", accepted: "accepted",
-  changes: "asked for changes on", approval: "Needs your approval:", review: "Ready for review:" };
+  changes: "asked for changes on", approval: "Needs your approval:", review: "Ready for review:",
+  account_stopped: "A provider suspended one of your accounts. Its tasks are stopped." };
 async function openNotifications() {
   let list = [];
   try { [list] = await Promise.all([api("GET", "/v1/notifications"), loadTeam()]); } catch (e) { say(e.message, "bad"); return; }
   drawer("Notifications", list.length ? el("ul", { class: "timeline" }, list.map((n) => el("li", {},
-    el("span", { class: `dot ${n.read ? "" : "info"}` }), el("a", { href: `#/task/${encodeURIComponent(n.task_id)}`, onclick: closeOverlay },
+    el("span", { class: `dot ${n.read ? "" : "info"}` }), el("a", { href: n.task_id ? `#/task/${encodeURIComponent(n.task_id)}` : "#/agents", onclick: closeOverlay },
       el("div", {}, n.actor ? `${nameOf(n.actor)} ` : "", NOTICE[n.kind] || n.kind, " ", el("strong", {}, n.title)), el("div", { class: "muted" }, ago(n.created))))))
     : el("div", { class: "empty" }, el("strong", {}, "Nothing yet"), "Handoffs, mentions and reviews show up here."));
   if (list.some((n) => !n.read)) {

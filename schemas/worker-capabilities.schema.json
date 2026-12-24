@@ -30,6 +30,7 @@
           "adapter": {"type": "string"},
           "version": {"type": "string"},
           "account_alias": {"type": "string"},
+          "login": {"enum": ["subscription", "api_key"], "description": "How the adapter signs in. Subscriptions share limits across machines."},
           "egress": {"enum": ["provider_only", "none", "native_cli"]},
           "state": {"enum": ["ready", "rate_limited", "auth_failed", "disabled"]},
           "quota": {
