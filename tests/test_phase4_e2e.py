@@ -519,3 +519,55 @@ def test_two_enrolled_workers_with_different_account_aliases_stay_apart(world, r
     _, err = result.communicate(timeout=60)
     assert result.returncode != 0 and "laptop-c" in err
     assert "laptop-c" not in hub.heartbeats()
+
+
+# 6. Two devices, each signed in to the same Claude plan with its own subscription token.
+
+
+def subscription_claude(base_dir, root, machine, alias="aryan-claude"):
+    """A fake Claude Code signed in with a subscription token that only this machine holds."""
+    binary = e2e.install_fake("claude", base_dir / "bin")
+    secret = f"sk-ant-oat01-relaytest-{machine}-" + uuid.uuid4().hex
+    token = e2e.secret_file(root / "creds" / machine / "claude.token", secret)
+    return {"adapter": "claude-code", "kind": "claude-code", "account_alias": alias, "binary": str(binary),
+            "tested_versions": ["2.1.12"], "egress": ["api.anthropic.com:443"],
+            "credential": {"env": "CLAUDE_CODE_OAUTH_TOKEN", "file": str(token)}}, secret
+
+
+def test_two_devices_on_one_claude_plan_share_one_account_and_split_the_work(world, relay_worker, base_dir, fixture_repo):
+    root, hub = world
+    repo, head = fixture_repo
+    claude_a, secret_a = subscription_claude(base_dir, root, "desktop-a")
+    claude_b, secret_b = subscription_claude(base_dir, root, "laptop-b")
+    a = enrolled(world, relay_worker, fixture_repo, worker_id="desktop-a", adapters=[claude_a])
+    b = enrolled(world, relay_worker, fixture_repo, worker_id="laptop-b", adapters=[claude_b])
+    a.heartbeat()
+    b.heartbeat()
+    beats = hub.heartbeats()
+    for machine in ("desktop-a", "laptop-b"):
+        (adapter,) = beats[machine]["adapters"]
+        assert (adapter["login"], adapter["account_alias"], adapter["state"]) == ("subscription", "aryan-claude", "ready")
+
+    # The hub sees one account on two machines, and nothing of either token.
+    (account,) = hub.owner.get("/v1/accounts").json()
+    assert (account["account_alias"], account["state"], sorted(account["machines"])) == \
+        ("aryan-claude", "ok", ["desktop-a", "laptop-b"])
+
+    # Two tasks go to two machines: the second goes to the machine that is not busy.
+    first = hub.approve(hub.submit(task(base_commit=head, allowed_adapters=["claude-code"]), "two-dev-1"))
+    second = hub.approve(hub.submit(task(base_commit=head, allowed_adapters=["claude-code"]), "two-dev-2"))
+    placed = {hub.plan(t["task_id"])["plan"]["worker_id"]: t["task_id"] for t in (first, second)}
+    assert sorted(placed) == ["desktop-a", "laptop-b"]
+
+    for worker in (a, b):
+        out = worker.run_once()
+        assert out["terminal"]["type"] == "result", worker.last_stderr
+    for machine, task_id in placed.items():
+        done = hub.plan(task_id)
+        assert done["status"] == "review", done["events"]
+        assert result_event(done)["usage"]["output_tokens"] > 0
+
+    (account,) = hub.owner.get("/v1/accounts").json()
+    assert account["runs_5h"] == 2 and account["tokens_5h"] > 0 and account["state"] == "ok"
+    for secret in (secret_a, secret_b):
+        assert secret.encode() not in hub.raw_state()
