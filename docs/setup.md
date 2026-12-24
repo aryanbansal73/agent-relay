@@ -121,10 +121,17 @@ The machine shows as **Connected** on the Machines tab, and its agents appear on
 
 ### Use your Claude subscription
 
-Run `claude setup-token`, approve it in the browser, and save the token it prints in its own file with `chmod 600`. It lasts a year. In `worker.json`, set the Claude credential to that file and change its `env`:
+In `worker.json`, set the Claude credential's `env` and the file to keep the token in:
 
 ```json
 "credential": {"env": "CLAUDE_CODE_OAUTH_TOKEN", "file": "/home/you/.config/relay/claude.token"}
+```
+
+Then sign in. This runs `claude setup-token`, which opens the browser and prints a token. Paste it when asked. It lasts a year, and `--status` shows how long is left:
+
+```sh
+relay-worker login --config worker.json --adapter claude-code
+relay-worker login --config worker.json --status
 ```
 
 - The token is yours alone. Only run your own tasks with it: leave the login marked personal, and never mark it as an org account. Anthropic [does not allow](https://code.claude.com/docs/en/legal-and-compliance) routing other people's requests through a subscription, so everyone brings their own login or API key.
@@ -136,17 +143,16 @@ Run `claude setup-token`, approve it in the browser, and save the token it print
 
 Codex keeps one sign-in file per machine, and renews it as it runs. Give the worker its own sign-in, apart from the one you use yourself:
 
-```sh
-mkdir -p -m 700 ~/.config/relay/codex
-CODEX_HOME=~/.config/relay/codex codex -c cli_auth_credentials_store='"file"' login
-```
-
 ```json
 "egress": ["chatgpt.com:443", "auth.openai.com:443"],
 "credential": {"env": "CODEX_AUTH_JSON", "file": "/home/you/.config/relay/codex/auth.json"}
 ```
 
 **On macOS, Codex runs without its own sandbox.** Codex normally wraps each command it runs in a macOS sandbox of its own, and macOS cannot start one inside the worker's. So when the worker's Seatbelt sandbox is active, it starts Codex with `--sandbox danger-full-access`; on Linux, or anywhere the worker has no sandbox, Codex keeps `workspace-write`. The worker's sandbox still keeps Codex's commands out of your home folder (`~/.ssh`, keys, Desktop), lets them write only in the job's folders, and lets them reach only the allowlisted hosts through the proxy. What is lost is Codex's own per-command layer: a command can reach the plan's two OpenAI hosts and can change the job's copy of the sign-in, which the worker only keeps if it is for the same account. See [subscriptions](subscriptions.md#codex-on-macos).
+
+```sh
+relay-worker login --config worker.json --adapter codex   # add --device on a machine without a browser
+```
 
 Sign in again on every machine: OpenAI says not to [share one `auth.json`](https://learn.chatgpt.com/docs/auth/ci-cd-auth) between machines or jobs, so the worker needs `"slots": 1` with it. OpenAI recommends API keys for most automation, and this sign-in for trusted private use only.
 

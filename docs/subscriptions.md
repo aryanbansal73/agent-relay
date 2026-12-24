@@ -2,7 +2,7 @@
 
 One hub hands out the tasks. Each machine runs them on a Claude or ChatGPT plan it is signed in to. The tokens stay on the machines: the hub sees only the account's name, its state and the token counts of finished runs.
 
-Set each machine up with the [Claude](setup.md#use-your-claude-subscription) or [Codex](setup.md#use-your-chatgpt-plan-for-codex) steps, and give the login an `account_alias`:
+Set each machine up with the [Claude](setup.md#use-your-claude-subscription) or [Codex](setup.md#use-your-chatgpt-plan-for-codex) steps, and give the login an `account_alias` (the [two-device design](oauth-devices.md) explains why each machine signs in for itself):
 
 - **Same plan on two machines: same alias.** They share one limit, so the hub treats them as one account.
 - **Different plans: different aliases.** Otherwise the hub thinks they share a limit.

@@ -12,6 +12,9 @@ fn usage() -> ExitCode {
            enroll     --config FILE --code CODE --hub-fingerprint sha256:HEX [--wait-seconds N] [--force]\n\
            enroll     --config FILE --resume [--wait-seconds N]\n\
                                       pair with a hub over TLS (https:// hub_url)\n\
+           login      --config FILE --adapter claude-code|codex [--device]\n\
+                                      sign this machine in to your plan with the provider's own CLI\n\
+           login      --config FILE --status   show this machine's sign-ins\n\
            sandbox-exec --spec FILE   run a SandboxSpec (JSON) and stream its output (debugging and tests)\n\
            local-agent                in-sandbox agent loop for the local model adapter"
     );
@@ -29,6 +32,7 @@ fn main() -> ExitCode {
         "__sandbox-init" => relay_worker::sandbox::init_main(rest),
         "sandbox-exec" => relay_worker::sandbox::exec_main(rest),
         "local-agent" => relay_worker::local_agent::main(rest),
+        "login" => relay_worker::login::main(rest),
         "enroll" => relay_worker::enroll::main(rest),
         "probe" | "heartbeat" | "run-once" | "serve" => relay_worker::supervisor::main(command, rest),
         _ => return usage(),

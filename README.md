@@ -157,6 +157,8 @@ Tasks can also start from a GitHub label, a pull request comment or a schedule, 
 | --- | --- |
 | [Architecture](docs/architecture.md) | Routing, worker protocol, storage, memory and recovery |
 | [Setup and usage guide](docs/setup.md) | Install, pair machines, sign in to agents, run tasks and troubleshoot |
+| [Two devices on OAuth](docs/oauth-devices.md) | Why each device signs in for itself, how similar projects do it, and how to add a second device |
+| [SQLite or PostgreSQL](docs/database.md) | Move the hub's data to PostgreSQL, and back |
 | [Many machines on subscriptions](docs/subscriptions.md) | How the hub balances plans, waits out limits and reacts to suspensions |
 | [Working as a team](docs/team.md) | Members and roles, shared machines, the board, shared context and budgets |
 | [Effort routing](docs/effort-routing.md) | How Auto classifies a task, picks the agent and effort, and climbs the effort ladder on failure |

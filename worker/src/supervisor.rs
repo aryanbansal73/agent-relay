@@ -1139,6 +1139,10 @@ impl Worker {
         let Some(after) = codex::renewed(before, &String::from_utf8_lossy(&bytes)) else { return };
         codex::secrets(&after).iter().for_each(|s| self.redactor.add(s));
         if let Some(cred) = &adapter.credential {
+            // The owner may have signed in again while the job ran. That newer sign-in stays.
+            if !matches!(adapter.read_credential(), Ok(Some((_, now))) if now == before) {
+                return;
+            }
             if let Err(e) = crate::identity::write_atomic(&cred.file, after.as_bytes(), 0o600) {
                 self.log(&format!("cannot save the renewed sign-in for {}: {e}", adapter.adapter));
             }
