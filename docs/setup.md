@@ -28,6 +28,14 @@ python -m relay serve
 
 State goes into `.relay/` in the checkout (SQLite, tokens, the hub CA). It is ignored by git.
 
+**On macOS you can keep the owner token in the Keychain** instead of `.relay/owner`, so other programs running as you can't read it from a file. Stop the hub, then:
+
+```sh
+python -m relay owner-token to-keychain
+```
+
+The file is replaced by `.relay/owner.keychain`, which only names the Keychain item. The hub, the CLI and `doctor` read the token from there, also when the hub runs as a launchd service, without a prompt. To go back: `python -m relay owner-token to-file`. Off macOS the token stays in the file.
+
 ## 3. Open the dashboard
 
 In a second terminal on the hub machine:

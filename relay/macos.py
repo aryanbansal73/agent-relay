@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import httpx
 
+from . import owner_token
 from .api import worker_token_for
 from .subscription import ADAPTERS, Refused, envelope, invoke, probe
 
@@ -119,7 +120,7 @@ def main():
         from .mac_check import verify
         if not args.from_task:
             parser.error("Pass --from-task with the saved report ID")
-        token = (args.state / "owner").read_text()
+        token = owner_token.read(args.state)
         with httpx.Client(base_url=f"http://127.0.0.1:{args.port}", trust_env=False,
                           headers={"Authorization": "Bearer " + token}) as owner:
             print(json.dumps(verify(json.loads(handoff(owner, args.from_task))["report"]), indent=2))
@@ -131,7 +132,7 @@ def main():
     def client(token):
         return httpx.Client(base_url=url, trust_env=False, headers={"Authorization": "Bearer " + token})
     master = (args.state / "worker").read_text()
-    with client((args.state / "owner").read_text()) as owner, client(
+    with client(owner_token.read(args.state)) as owner, client(
         worker_token_for(master, "mac-cli-" + args.provider)
     ) as worker:
         prompt = input("Task: ") if sys.stdin.isatty() else sys.stdin.read().strip()

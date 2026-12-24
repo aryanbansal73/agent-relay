@@ -12,7 +12,7 @@ import sys
 import httpx
 import uvicorn
 
-from . import budgets, operator_cli, pipelines
+from . import budgets, operator_cli, owner_token, pipelines
 from .api import SLUG, create_app, worker_token_for
 from .approvals import notifiers_from
 from .triggers import ensure_secret
@@ -46,10 +46,10 @@ def doctor(state, port):
     check("python", sys.version_info >= (3, 11), sys.version.split()[0])
     hub = state / "hub.sqlite"
     check("hub state", hub.exists(), str(state) if hub.exists() else f"none in {state} (run serve once on the hub)", required=False)
-    if (state / "owner").exists():
+    if (state / "owner").exists() or owner_token.in_keychain(state):
         try:
             response = httpx.get(f"http://127.0.0.1:{port}/v1/fleet", timeout=3, trust_env=False,
-                                 headers={"Authorization": f"Bearer {(state / 'owner').read_text()}"})
+                                 headers={"Authorization": f"Bearer {owner_token.read(state)}"})
             live = [w["worker_id"] for w in response.json().get("workers", []) if w.get("live") and not w.get("builtin")]
             check("hub reachable", response.status_code == 200,
                   f"127.0.0.1:{port}, live machines: {', '.join(live) or 'none'}" if response.status_code == 200
@@ -150,6 +150,8 @@ def main():
     serve_parser.add_argument("--slack-webhook-file", type=Path, help="file holding a Slack incoming webhook URL")
     service = commands.add_parser("service", help="write a launchd (macOS) or systemd (Linux) service that keeps the hub running")
     service.add_argument("serve_args", nargs=argparse.REMAINDER, help="serve options after --, e.g. -- --worker-listen")
+    moves = commands.add_parser("owner-token", help="move the owner token into the macOS Keychain or back to STATE/owner")
+    moves.add_argument("move", choices=["to-keychain", "to-file"])
     dashboard = commands.add_parser("dashboard", help="print a one-time dashboard login URL")
     dashboard.add_argument("--origin", help="origin to print in the URL (default http://127.0.0.1:PORT)")
     commands.add_parser("pair").add_argument("worker_id")
@@ -203,13 +205,13 @@ def main():
     if args.command == "serve":
         os.umask(0o077)
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for role in ("owner", "worker"):
+        for role in ("worker",) if owner_token.in_keychain(state) else ("owner", "worker"):
             try:
                 with (state / role).open("x") as stream:
                     stream.write(secrets.token_urlsafe(32))
             except FileExistsError:
                 pass
-        app = create_app(state / "hub.sqlite", (state / "owner").read_text(),
+        app = create_app(state / "hub.sqlite", owner_token.read(state),
                          (state / "worker").read_text(), rp_id=args.rp_id, origin=args.origin,
                          webhook_url=args.webhook_url, github_owner=args.github_owner,
                          webhook_secret=ensure_secret(state / "github-webhook-secret"),
@@ -225,6 +227,13 @@ def main():
     if args.command == "service":
         from . import service as service_module
         service_module.main(args)
+        return
+    if args.command == "owner-token":
+        try:
+            owner_token.to_keychain(state) if args.move == "to-keychain" else owner_token.to_file(state)
+        except (owner_token.KeychainError, OSError) as error:
+            parser.error(str(error))
+        print("Owner token moved " + ("into the login Keychain." if args.move == "to-keychain" else "back to STATE/owner."))
         return
     if args.command == "dashboard":
         from .sessions import Db, dashboard_db_path, issue_login_code
@@ -250,7 +259,7 @@ def main():
         print(worker_token_for((state / "worker").read_text(), args.worker_id))
         return
     role = "worker" if args.command == "work" else "owner"
-    token = (state / role).read_text()
+    token = owner_token.read(state) if role == "owner" else (state / role).read_text()
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}", trust_env=False,
                       headers={"Authorization": f"Bearer {token}"}) as client:
         if args.command == "work":
