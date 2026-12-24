@@ -37,6 +37,7 @@ fn only_spec_env_is_visible() {
         host_uid: ids,
         host_gid: ids,
         init_exe: Some(PathBuf::from(env!("CARGO_BIN_EXE_relay-worker"))),
+        broker: None,
     };
     let mut run = sandbox::spawn(&spec).unwrap();
     let mut out = String::new();

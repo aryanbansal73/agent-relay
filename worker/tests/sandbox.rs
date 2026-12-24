@@ -59,6 +59,7 @@ fn spec(d: &Dirs, code: &str, egress: Egress) -> SandboxSpec {
         host_uid: sandbox_ids().0,
         host_gid: sandbox_ids().1,
         init_exe: Some(PathBuf::from(INIT)),
+        broker: None,
     }
 }
 
