@@ -158,6 +158,8 @@ def main():
     service.add_argument("serve_args", nargs=argparse.REMAINDER, help="serve options after --, e.g. -- --worker-listen")
     moves = commands.add_parser("owner-token", help="move the owner token into the macOS Keychain or back to STATE/owner")
     moves.add_argument("move", choices=["to-keychain", "to-file"])
+    serve_parser.add_argument("--otlp-endpoint", metavar="URL",
+                              help="send task timings and token counts to this OpenTelemetry collector, e.g. http://127.0.0.1:4318")
     dashboard = commands.add_parser("dashboard", help="print a one-time dashboard login URL")
     dashboard.add_argument("--origin", help="origin to print in the URL (default http://127.0.0.1:PORT)")
     commands.add_parser("pair").add_argument("worker_id")
@@ -233,7 +235,7 @@ def main():
                                                  telegram_token_file=args.telegram_token_file,
                                                  telegram_chat_id=args.telegram_chat_id,
                                                  slack_webhook_file=args.slack_webhook_file),
-                         signer=args.signer)
+                         signer=args.signer, otlp_endpoint=args.otlp_endpoint)
         serve(args, app)
         return
 
