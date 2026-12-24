@@ -104,7 +104,7 @@ fn run(command: &mut Command, what: &str) -> Result<(), String> {
 }
 
 fn login(adapter: &AdapterConfig, device: bool) -> Result<PathBuf, String> {
-    let wanted = if adapter.kind == AdapterKind::Codex { codex::LOGIN_ENV } else { claude::LOGIN_ENV };
+    let wanted = if adapter.kind == AdapterKind::Codex { codex::LOGIN_ENV } else { claude::OAUTH_ENV };
     let credential = adapter.credential.as_ref().filter(|_| adapter.is_subscription())
         .ok_or_else(|| format!("in the config, set this adapter's credential to {{\"env\": \"{wanted}\", \"file\": \"/absolute/path\"}} first"))?;
     let binary = adapter.binary.as_ref().ok_or("this adapter has no binary in the config")?;
