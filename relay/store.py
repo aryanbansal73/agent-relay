@@ -124,6 +124,19 @@ class WorkerRefused(Exception):
         self.status, self.detail = status, detail
 
 
+def _measured(event):
+    """What a trace says about how a run ended: numbers and categories, never its text."""
+    usage, out = event.get("usage") or {}, {}
+    for key in ("input_tokens", "output_tokens", "cost_usd"):
+        if usage.get(key) is not None:
+            out[key] = usage[key]
+    if outcome := (event.get("result") or {}).get("outcome"):
+        out["outcome"] = outcome
+    if category := (event.get("failure") or {}).get("category"):
+        out["category"] = category
+    return out
+
+
 class Store:
     """With routed=True the store plans with the fleet and limits it holds; otherwise callers supply plans."""
 
@@ -560,7 +573,7 @@ class Store:
             raise ValueError("patch_digest was not uploaded as a patch artifact on this attempt")
         db.execute("INSERT INTO events VALUES (?, ?, ?)", (lease_id, seq, body))
         self._span(row["task_id"], "event", worker=row["worker_id"], attempt=row["attempt_id"],
-                   start=event["sent_at"], type=kind, seq=seq)
+                   start=event["sent_at"], type=kind, seq=seq, **_measured(event))
         if kind == "renew":
             expires = min(now + LEASE_SECONDS, row["deadline"])
             db.execute("UPDATE tasks SET expires = ? WHERE lease_id = ?", (expires, lease_id))

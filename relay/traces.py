@@ -1,7 +1,7 @@
 """Local task traces: a W3C trace id per task and the spans the hub observes.
 
 Spans live in their own SQLite file next to the hub database, so this module adds no migration to
-the hub schema. Nothing is exported to a third party. The store calls record() and claim() from
+the hub schema. They leave the hub only if the owner names a collector (relay.otel). The store calls record() and claim() from
 the places where it already commits state; each call is one line there.
 """
 import json
@@ -33,6 +33,7 @@ class Traces:
                     worker_id TEXT, attempt_id TEXT, attributes TEXT NOT NULL
                 )
             """)
+            db.execute("CREATE TABLE IF NOT EXISTS export_state (last_id INTEGER NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS spans_by_task ON spans (task_id, id)")
 
     def close(self):
@@ -80,6 +81,22 @@ class Traces:
         span_id = self.record(task_id, "claim", worker=worker_id, attempt=attempt_id)
         trace_id = self.trace_id(task_id)
         return {"trace_id": trace_id, "traceparent": f"00-{trace_id}-{span_id}-01"}
+
+    def start_export(self):
+        """Export begins with the spans after the first time it is turned on, and then continues where it was."""
+        with self._lock, self._db as db:
+            if db.execute("SELECT 1 FROM export_state").fetchone() is None:
+                db.execute("INSERT INTO export_state SELECT coalesce(max(id), 0) FROM spans")
+
+    def unexported(self, limit):
+        with self._lock, self._db as db:
+            return db.execute("""
+                SELECT s.*, t.trace_id FROM spans s JOIN traces t ON t.task_id = s.task_id
+                WHERE s.id > (SELECT last_id FROM export_state) ORDER BY s.id LIMIT ?""", (limit,)).fetchall()
+
+    def exported(self, last_id):
+        with self._lock, self._db as db:
+            db.execute("UPDATE export_state SET last_id = ?", (last_id,))
 
     def trace(self, task_id):
         with self._lock, self._db as db:

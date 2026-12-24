@@ -25,6 +25,7 @@ from . import budgets, db as dbs, modes, team
 from .live import Live, install_live
 from .push import install_push
 from .signer import RemoteCA
+from .otel import Exporter
 from .phones import install_feed, install_phones
 from .routing_api import install_fleet, install_routing
 from .operator_api import install_operator
@@ -90,7 +91,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
                max_task_usd=budgets.DEFAULT_MAX_TASK_USD,
                max_project_usd_per_day=budgets.DEFAULT_MAX_PROJECT_USD_PER_DAY,
                rp_id=None, origin=None, webhook_url=None, webhook_secret=None, github_owner=None, signer=None,
-               channels=()):
+               channels=(), otlp_endpoint=None):
     """The owner listener app. app.state.hub holds what relay.device_api.create_worker_app needs."""
     if not owner_token or not worker_token or owner_token == worker_token:
         raise ValueError("Expected separate nonempty owner and worker tokens")
@@ -105,6 +106,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     dash = Dashboard(path, owner_token, store, clock=clock, rp_id=rp_id, origin=origin, webhook_url=webhook_url,
                      channels=channels)
     traces = Traces(str(path) + ".traces.sqlite", clock=clock)
+    exporter = Exporter(traces, otlp_endpoint) if otlp_endpoint else None
     live = Live(path)
     store.on_commit.append(live.changed)
 
@@ -128,11 +130,15 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     async def lifespan(app):
         dash.start()
         triggers.start()
+        if exporter:
+            exporter.start()
         try:
             yield
         finally:
             live.close()
             triggers.close()
+            if exporter:
+                exporter.close()
             traces.close()
             dash.close()
             store.close()
