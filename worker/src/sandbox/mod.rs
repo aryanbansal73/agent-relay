@@ -71,6 +71,35 @@ impl std::fmt::Display for Destination {
     }
 }
 
+/// A plain-HTTP name inside the sandbox that the egress proxy serves itself: it checks the
+/// agent's placeholder sign-in, swaps in the real one and forwards over TLS to one fixed host.
+#[derive(Clone)]
+pub struct Broker {
+    /// Virtual host the agent's base URL names, e.g. "anthropic.broker.relay".
+    pub host: String,
+    /// The provider host the request goes to, always over TLS.
+    pub upstream: Destination,
+    /// `Authorization` value the agent holds; anything else is refused.
+    pub placeholder: String,
+    /// `Authorization` value sent upstream.
+    pub secret: String,
+    /// Trust anchors for the upstream. None = the public web roots (webpki-roots); tests set a test CA.
+    pub trust: Option<std::sync::Arc<rustls::RootCertStore>>,
+}
+
+impl PartialEq for Broker {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.host, &self.upstream, &self.placeholder, &self.secret) == (&o.host, &o.upstream, &o.placeholder, &o.secret)
+    }
+}
+impl Eq for Broker {}
+
+impl std::fmt::Debug for Broker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Broker").field("host", &self.host).field("upstream", &self.upstream).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", content = "allow", rename_all = "snake_case")]
 pub enum Egress {
@@ -112,6 +141,9 @@ pub struct SandboxSpec {
     /// Working directory inside the sandbox. Default /work.
     pub cwd: Option<PathBuf>,
     pub egress: Egress,
+    /// Sign-in broker for this job's egress proxy. Never serialized: the secret stays host-side.
+    #[serde(skip)]
+    pub broker: Option<Broker>,
     pub limits: Limits,
     /// Host uid/gid the in-sandbox "agent" user (uid 1000) maps to.
     /// None = the supervisor's own euid/egid. The supervisor must make

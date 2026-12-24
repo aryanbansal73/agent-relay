@@ -5,8 +5,12 @@
 //! exactly the listed destinations. Everything else gets `403` and is recorded
 //! as "host:port" (or "invalid-request"). DNS is resolved here, on the host.
 //! Nothing is logged: no URLs, no headers, no credentials.
+//!
+//! An optional sign-in broker ([`Broker`]) adds one plain-HTTP name that this proxy serves
+//! itself: the agent holds only a per-job placeholder, and the real sign-in is added here,
+//! on the host, on the way to the provider's one fixed host over TLS.
 
-use super::Destination;
+use super::{Broker, Destination};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -73,6 +77,7 @@ pub(crate) fn splice_limited<A: Duplex, B: Duplex>(a: A, b: B, to_b: &[u8], up_l
 
 struct Shared {
     allow: Vec<Destination>,
+    broker: Option<Broker>,
     denied: Mutex<Vec<String>>,
     conns: Mutex<HashMap<u64, UnixStream>>,
     next: AtomicU64,
@@ -87,13 +92,14 @@ pub(crate) struct Proxy {
 
 impl Proxy {
     /// Bind `path` (owned by uid/gid when the supervisor is root) and start serving.
-    pub(crate) fn start(path: &Path, allow: Vec<Destination>, owner: Option<(u32, u32)>) -> io::Result<Proxy> {
+    pub(crate) fn start(path: &Path, allow: Vec<Destination>, owner: Option<(u32, u32)>, broker: Option<Broker>) -> io::Result<Proxy> {
         let listener = UnixListener::bind(path)?;
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
         }
         let shared = Arc::new(Shared {
             allow,
+            broker,
             denied: Mutex::new(Vec::new()),
             conns: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
@@ -176,6 +182,19 @@ fn handle(mut client: UnixStream, s: &Shared) {
     let dest = match &req {
         Request::Connect(d) | Request::Http(d, _, _) => d,
     };
+    if let (Request::Http(d, head, body), Some(b)) = (&req, &s.broker) {
+        if d.port == 80 && d.host.eq_ignore_ascii_case(&b.host) {
+            if rest.len() as u64 > *body {
+                record(s, "invalid-request".into());
+                return respond(&mut client, "403 Forbidden");
+            }
+            let Some(head) = broker_head(head, b) else {
+                record(s, format!("{}:80 (wrong sign-in)", b.host));
+                return respond(&mut client, "403 Forbidden");
+            };
+            return broker_forward(client, b, head, rest, *body);
+        }
+    }
     if !s.allow.iter().any(|a| a.port == dest.port && a.host.eq_ignore_ascii_case(&dest.host)) {
         record(s, dest.to_string());
         return respond(&mut client, "403 Forbidden");
@@ -199,6 +218,72 @@ fn handle(mut client: UnixStream, s: &Shared) {
             splice_limited(client, upstream, &head, Some(body - rest.len() as u64));
         }
     }
+}
+
+/// Rewrite a request head (already origin-form, `Connection: close`) for the broker's upstream:
+/// Host becomes the upstream host and the one `Authorization` header must carry the placeholder,
+/// which is swapped for the secret. No other header changes. None = refuse.
+fn broker_head(head: &[u8], b: &Broker) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut out = String::with_capacity(text.len() + b.secret.len());
+    let mut auth = 0;
+    for (i, line) in text.split("\r\n").enumerate() {
+        let name = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        if i > 0 && name == "host" {
+            out.push_str(&format!("Host: {}", b.upstream.host));
+        } else if i > 0 && name == "authorization" {
+            auth += 1;
+            if line.split_once(':')?.1.trim() != b.placeholder {
+                return None;
+            }
+            out.push_str(&format!("Authorization: {}", b.secret));
+        } else if i > 0 && (name == "x-api-key" || name == "proxy-authorization") {
+            return None;
+        } else {
+            out.push_str(line);
+        }
+        out.push_str("\r\n");
+    }
+    out.truncate(out.len() - 2);
+    (auth == 1).then(|| out.into_bytes())
+}
+
+fn tls_config(roots: Arc<rustls::RootCertStore>) -> Option<Arc<rustls::ClientConfig>> {
+    let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Some(Arc::new(config))
+}
+
+fn broker_tls(b: &Broker) -> Option<Arc<rustls::ClientConfig>> {
+    if let Some(trust) = &b.trust {
+        return tls_config(trust.clone());
+    }
+    static PUBLIC: std::sync::OnceLock<Option<Arc<rustls::ClientConfig>>> = std::sync::OnceLock::new();
+    PUBLIC
+        .get_or_init(|| tls_config(Arc::new(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })))
+        .clone()
+}
+
+/// One request: head and body to the upstream over TLS, then the response back until it closes.
+fn broker_forward(mut client: UnixStream, b: &Broker, head: Vec<u8>, rest: Vec<u8>, body: u64) {
+    let (Some(config), Ok(name)) = (broker_tls(b), rustls::pki_types::ServerName::try_from(b.upstream.host.clone())) else {
+        return respond(&mut client, "502 Bad Gateway");
+    };
+    let Ok(tcp) = connect(&b.upstream) else { return respond(&mut client, "502 Bad Gateway") };
+    let Ok(conn) = rustls::ClientConnection::new(config, name) else { return respond(&mut client, "502 Bad Gateway") };
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let sent = tls.write_all(&head).and_then(|_| tls.write_all(&rest)).and_then(|_| {
+        io::copy(&mut Read::by_ref(&mut client).take(body - rest.len() as u64), &mut tls).map(|_| ())
+    }).and_then(|_| tls.flush());
+    if sent.is_err() {
+        return respond(&mut client, "502 Bad Gateway");
+    }
+    // A server that closes without close_notify ends the copy with an error: the bytes are already sent.
+    let _ = io::copy(&mut tls, &mut client);
+    let _ = client.shutdown(Shutdown::Both);
 }
 
 fn connect(d: &Destination) -> io::Result<TcpStream> {
@@ -335,6 +420,169 @@ mod tests {
         }
     }
 
+    fn broker(trust: Option<Arc<rustls::RootCertStore>>, upstream: &str) -> Broker {
+        Broker {
+            host: "anthropic.broker.relay".into(),
+            upstream: Destination::parse(upstream).unwrap(),
+            placeholder: "Bearer relay-placeholder-0123".into(),
+            secret: "Bearer real-secret-xyz".into(),
+            trust,
+        }
+    }
+
+    fn broker_request(auth: &str, extra: &str, body: &str) -> Vec<u8> {
+        format!("POST http://anthropic.broker.relay/v1/messages?beta=true HTTP/1.1\r\nHost: anthropic.broker.relay\r\n\
+                 Authorization: {auth}\r\nanthropic-beta: oauth-2025-04-20\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
+            .into_bytes()
+    }
+
+    #[test]
+    fn the_broker_swaps_only_the_placeholder_and_the_host() {
+        let b = broker(None, "api.anthropic.com:443");
+        let req = broker_request("Bearer relay-placeholder-0123", "", "{}");
+        let Ok(Request::Http(_, head, _)) = parse(&req[..req.len() - 2]) else { panic!() };
+        let out = String::from_utf8(broker_head(&head, &b).unwrap()).unwrap();
+        assert!(out.starts_with("POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\n"), "{out}");
+        assert!(out.contains("\r\nAuthorization: Bearer real-secret-xyz\r\n"));
+        assert!(out.contains("\r\nanthropic-beta: oauth-2025-04-20\r\n"));
+        assert!(!out.contains("placeholder") && out.ends_with("Connection: close\r\n\r\n"));
+        for (auth, extra) in [("Bearer guess", ""), ("Bearer relay-placeholder-0123", "Authorization: Bearer x\r\n"),
+                              ("Bearer relay-placeholder-0123", "x-api-key: k\r\n")] {
+            let req = broker_request(auth, extra, "{}");
+            let Ok(Request::Http(_, head, _)) = parse(&req[..req.len() - 2]) else { panic!() };
+            assert!(broker_head(&head, &b).is_none(), "{auth} {extra}");
+        }
+        let req = format!("POST http://anthropic.broker.relay/v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+        let Ok(Request::Http(_, head, _)) = parse(req.as_bytes()) else { panic!() };
+        assert!(broker_head(&head, &b).is_none(), "no Authorization at all");
+    }
+
+    #[test]
+    fn the_broker_forwards_over_tls_and_refuses_a_wrong_placeholder() {
+        use std::sync::mpsc;
+        let pki = crate::testpki::Pki::new();
+        let cert = pki.server(crate::testpki::ServerOpts { dns: "localhost".into(), ip: None });
+        let server = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth().with_single_cert(cert.chain, cert.key).unwrap();
+        let server = Arc::new(server);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().take(1) {
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server.clone()).unwrap(), tcp.unwrap());
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") || !got.ends_with(b"{\"x\":1}") {
+                    let n = tls.read(&mut buf).unwrap();
+                    if n == 0 { break; }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                tx.send(String::from_utf8(got).unwrap()).unwrap();
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        let (_dir, path) = socket_path("broker");
+        let proxy = Proxy::start(&path, vec![], None, Some(broker(Some(Arc::new(roots)), &format!("localhost:{port}")))).unwrap();
+
+        let mut c = UnixStream::connect(&path).unwrap();
+        c.write_all(&broker_request("Bearer relay-placeholder-0123", "", "{\"x\":1}")).unwrap();
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK") && reply.ends_with("ok"), "{reply}");
+        let seen = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(seen.contains("\r\nHost: localhost\r\n") && seen.contains("\r\nAuthorization: Bearer real-secret-xyz\r\n"), "{seen}");
+        assert!(!seen.contains("placeholder"));
+
+        let mut c = UnixStream::connect(&path).unwrap();
+        c.write_all(&broker_request("Bearer relay-placeholder-9999", "", "{}")).unwrap();
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        assert_eq!(proxy.denied(), vec!["anthropic.broker.relay:80 (wrong sign-in)".to_string()]);
+    }
+
+    /// The real Claude Code CLI against the broker and a fake TLS provider: no Anthropic contact.
+    /// Run with RELAY_REAL_CLAUDE=/path/to/claude cargo test -- --ignored real_claude
+    #[test]
+    #[ignore]
+    fn real_claude_code_reaches_the_provider_only_through_the_broker() {
+        use std::sync::mpsc;
+        let claude = std::env::var("RELAY_REAL_CLAUDE").expect("RELAY_REAL_CLAUDE");
+        let pki = crate::testpki::Pki::new();
+        let cert = pki.server(crate::testpki::ServerOpts { dns: "localhost".into(), ip: None });
+        let server = Arc::new(rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth().with_single_cert(cert.chain, cert.key).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<(String, bool, bool)>();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(tcp) = tcp else { continue };
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server.clone()).unwrap(), tcp);
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => got.extend_from_slice(&buf[..n]) }
+                }
+                let head = String::from_utf8_lossy(&got).to_string();
+                let first = head.lines().next().unwrap_or("").to_string();
+                let real = head.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer sk-ant-oat01-dummy-real"));
+                let ph = head.contains("relay-placeholder");
+                let _ = tx.send((first, real, ph));
+                let body = br#"{"type":"error","error":{"type":"authentication_error","message":"fake provider"}}"#;
+                let _ = write!(tls, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = tls.write_all(body);
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        let (dir, path) = socket_path("real-claude");
+        let mut b = broker(Some(Arc::new(roots)), &format!("localhost:{port}"));
+        b.placeholder = "Bearer relay-placeholder-e2e".into();
+        b.secret = "Bearer sk-ant-oat01-dummy-real".into();
+        let proxy = Proxy::start(&path, vec![], None, Some(b)).unwrap();
+        // The sandbox's 127.0.0.1:3128 front, as init provides it.
+        let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let front_port = front.local_addr().unwrap().port();
+        let sock = path.clone();
+        std::thread::spawn(move || {
+            for c in front.incoming() {
+                let (Ok(c), Ok(u)) = (c, UnixStream::connect(&sock)) else { continue };
+                std::thread::spawn(move || splice(c, u, &[]));
+            }
+        });
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let proxy_url = format!("http://127.0.0.1:{front_port}");
+        let out = std::process::Command::new(&claude)
+            .args(["-p", "hi", "--output-format", "json", "--safe-mode", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"])
+            .env_clear()
+            .envs([("PATH", "/usr/bin:/bin"), ("HOME", home.to_str().unwrap()), ("HTTP_PROXY", &proxy_url), ("HTTPS_PROXY", &proxy_url),
+                   ("http_proxy", &proxy_url), ("https_proxy", &proxy_url), ("NO_PROXY", ""),
+                   ("CLAUDE_CODE_OAUTH_TOKEN", "relay-placeholder-e2e"), ("ANTHROPIC_BASE_URL", "http://anthropic.broker.relay"),
+                   ("DISABLE_TELEMETRY", "1"), ("DISABLE_ERROR_REPORTING", "1"), ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let seen: Vec<_> = rx.try_iter().collect();
+        eprintln!("upstream saw {} request(s): {:?}", seen.len(), seen.iter().map(|s| &s.0).collect::<Vec<_>>());
+        eprintln!("refused by the proxy: {:?}", proxy.denied());
+        eprintln!("claude exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stdout).chars().take(200).collect::<String>());
+        assert!(!seen.is_empty(), "Claude Code sent nothing through the broker");
+        assert!(seen.iter().all(|(_, real, ph)| *real && !*ph), "every upstream request carries the real sign-in, never the placeholder");
+        assert!(proxy.denied().is_empty(), "nothing tried to go around the broker: {:?}", proxy.denied());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("fake provider") || !out.status.success());
+    }
+
     #[test]
     fn parses_connect_and_absolute_form() {
         assert_eq!(dest(parse(b"CONNECT API.example.com:443 HTTP/1.1\r\nHost: x\r\n\r\n")).0, "api.example.com:443");
@@ -394,7 +642,7 @@ mod tests {
     #[test]
     fn connections_are_capped() {
         let (_d, path) = socket_path("cap");
-        let proxy = Proxy::start(&path, vec![], None).unwrap();
+        let proxy = Proxy::start(&path, vec![], None, None).unwrap();
         let mut held: Vec<UnixStream> = (0..MAX_CONNS + 6).map(|_| UnixStream::connect(&path).unwrap()).collect();
         let mut closed = 0;
         for c in held.iter_mut() {
@@ -414,7 +662,7 @@ mod tests {
         let port = upstream.local_addr().unwrap().port();
         upstream.set_nonblocking(true).unwrap();
         let (_d, path) = socket_path("pipe");
-        let proxy = Proxy::start(&path, vec![Destination::parse(&format!("127.0.0.1:{port}")).unwrap()], None).unwrap();
+        let proxy = Proxy::start(&path, vec![Destination::parse(&format!("127.0.0.1:{port}")).unwrap()], None, None).unwrap();
         let mut c = UnixStream::connect(&path).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let one = format!("GET http://127.0.0.1:{port}/a HTTP/1.1\r\n\r\n");

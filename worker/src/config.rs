@@ -120,6 +120,10 @@ pub struct Credential {
     pub env: String,
     /// Host file holding the secret. Read at job time only.
     pub file: PathBuf,
+    /// Keep the secret out of the sandbox: the agent gets a per-job placeholder and the egress
+    /// proxy adds the real sign-in on the way to the provider (claude-code subscription only).
+    #[serde(default)]
+    pub broker: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -458,6 +462,9 @@ fn validate_adapter(a: &AdapterConfig) -> Result<(), String> {
             if !cred.file.is_absolute() {
                 return Err(format!("adapter {name}: credential.file must be an absolute path"));
             }
+            if cred.broker && !(a.kind == AdapterKind::ClaudeCode && cred.env == crate::adapters::claude::OAUTH_ENV) {
+                return Err(format!("adapter {name}: credential.broker works only for a claude-code subscription token ({})", crate::adapters::claude::OAUTH_ENV));
+            }
             forbid("model", a.model.is_some())?;
             forbid("endpoint", a.endpoint.is_some())?;
             forbid("simulate", a.simulate.is_some())?;
@@ -651,5 +658,15 @@ pub(crate) mod tests {
         std::fs::write(&file, "sk-test-0123456789\n").unwrap();
         assert_eq!(a.read_credential().unwrap(), Some(("ANTHROPIC_API_KEY".into(), "sk-test-0123456789".into())));
         assert!(a.credential_mtime().is_some());
+    }
+
+    #[test]
+    fn the_broker_is_only_for_a_claude_subscription_token() {
+        let mut c = Config::parse(DOC_EXAMPLE).unwrap();
+        let a = &mut c.adapters[0];
+        a.credential.as_mut().unwrap().broker = true;
+        assert!(validate_adapter(a).unwrap_err().contains("credential.broker"), "an API key is not brokered");
+        a.credential.as_mut().unwrap().env = crate::adapters::claude::OAUTH_ENV.into();
+        validate_adapter(a).unwrap();
     }
 }
