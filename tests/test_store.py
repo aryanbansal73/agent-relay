@@ -159,3 +159,15 @@ def test_ready_heartbeat_lifts_auth_failed_but_not_rate_limit(tmp_path):
         ready["sent_at"] = datetime.fromtimestamp(now + 60, timezone.utc).isoformat()
         store.heartbeat(ready)
         assert [entry["adapter"] for entry in store.limits()] == ["mock-b"]
+
+
+def test_many_tasks_are_read_with_one_round_of_planning(store, monkeypatch):
+    ids = [store.submit(str(n), TASK, PLAN)["task_id"] for n in range(5)]
+    rounds, refresh = [], store._refresh
+    monkeypatch.setattr(store, "_refresh", lambda db: (rounds.append(1), refresh(db)))
+    many, waiting = store.get_many(ids), store.awaiting()
+    assert len(rounds) == 2 and [t["task_id"] for t in many] == ids
+    assert many == [store.get(i) for i in ids]
+    assert waiting == {t["task_id"]: t["digest"] for t in many}
+    with pytest.raises(KeyError):
+        store.get_many([ids[0], "missing"])

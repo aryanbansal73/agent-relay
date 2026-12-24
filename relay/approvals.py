@@ -170,28 +170,25 @@ class Approvals:
     def sync(self):
         """Create requests for tasks waiting on a digest and expire or supersede stale ones."""
         now, created = self._now(), []
-        waiting = {}
-        for task_id in (self._task_ids() if self._task_ids else []):
-            read = self.store.get(task_id)
-            if read["status"] == "awaiting_approval":
-                waiting[task_id] = read
+        ids = self._task_ids() if self._task_ids else []
+        digests = self.store.awaiting() if ids else {}
+        waiting = {task_id: digests[task_id] for task_id in ids if task_id in digests}
         with self.db.tx() as c:
             c.execute("UPDATE approval_requests SET state = 'expired' WHERE state = 'pending' AND expires < ?", (now,))
             for row in c.execute("SELECT request_id, task_id, digest FROM approval_requests WHERE state = 'pending'").fetchall():
-                read = waiting.get(row["task_id"])
-                if read is None or read["digest"] != row["digest"]:
+                if waiting.get(row["task_id"]) != row["digest"]:
                     c.execute("UPDATE approval_requests SET state = 'superseded' WHERE request_id = ?", (row["request_id"],))
-            for task_id, read in waiting.items():
-                have = c.execute("SELECT 1 FROM approval_requests WHERE task_id = ? AND digest = ? AND state IN ('pending', 'expired')",
-                                 (task_id, read["digest"])).fetchone()
-                if have:
+            have = {(row["task_id"], row["digest"]) for row in
+                    c.execute("SELECT task_id, digest FROM approval_requests WHERE state IN ('pending', 'expired')")}
+            for task_id, digest in waiting.items():
+                if (task_id, digest) in have:
                     continue  # an expired request is not replaced on its own; the owner can still use the dashboard
                 request_id = secrets.token_hex(16)
                 c.execute("INSERT INTO approval_requests VALUES (?, ?, ?, ?, ?, 'pending', NULL)",
-                          (request_id, task_id, read["digest"], now, now + REQUEST_SECONDS))
-                created.append((request_id, read))
-        for request_id, read in created:
-            self._notify(request_id, read)
+                          (request_id, task_id, digest, now, now + REQUEST_SECONDS))
+                created.append((request_id, task_id))
+        for request_id, task_id in created:
+            self._notify(request_id, self.store.get(task_id))
         self._sync_reviews()
         return [request_id for request_id, _ in created]
 
