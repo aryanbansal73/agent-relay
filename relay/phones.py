@@ -204,7 +204,7 @@ def install_feed(app, dash, store, owner):
         """Everything the phone's home screen needs in one small call."""
         from . import control, routing, team
         me = request.state.member
-        items = [feed_item(store.get(task_id)) for task_id in dash.visible_ids(me, limit=60)]
+        items = [feed_item(read) for read in store.get_many(dash.visible_ids(me, limit=60))]
         mine = dash.needing(me, [i["task_id"] for i in items if i["status"] in NEEDS_YOU])
         with store._transaction() as db:
             paused = control.paused(db)

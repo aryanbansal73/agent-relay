@@ -355,9 +355,20 @@ class Store:
             return self._active_limits(db, worker_id)
 
     def get(self, task_id):
+        return self.get_many([task_id])[0]
+
+    def get_many(self, task_ids):
+        """Several tasks as one moment: planning what waits runs once, not once per task."""
         with self._transaction() as db:
             self._refresh(db)
-            return self._read(db, task_id)
+            return [self._read(db, task_id) for task_id in task_ids]
+
+    def awaiting(self):
+        """{task_id: digest} of every task that waits for approval, without reading the tasks."""
+        with self._transaction() as db:
+            self._refresh(db)
+            return {row["task_id"]: row["digest"] for row in
+                    db.execute("SELECT task_id, digest FROM tasks WHERE status = 'awaiting_approval'")}
 
     def submit(self, key, task, plan=None, *, member=team.OWNER, inbox=False):
         """Queue a task. Its creator claims it at once, unless it goes to the inbox for anyone to take."""

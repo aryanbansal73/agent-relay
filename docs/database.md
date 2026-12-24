@@ -47,3 +47,7 @@ RELAY_DATABASE_URL=postgresql://localhost/test RELAY_DATABASE_SCHEMA=auto pytest
 ```
 
 The second one leaves a set of schemas per test behind, so use a database you can drop.
+
+## Speed
+
+PostgreSQL does not make one hub faster. With 150 tasks waiting, adding one more took about 11 ms on SQLite and 22 ms on PostgreSQL, both on the same computer (measured in December 2026 in a cloud container). Reading a task took 2 to 3 ms on both. Choose PostgreSQL for backups while the hub runs, for a database on another computer, or if you already look after one.
