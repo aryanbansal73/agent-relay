@@ -4,6 +4,9 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
+from relay.api import worker_token_for
+from relay.routing import iso
+
 from test_dashboard import HOST, TASK, bearer, hub, login, same_origin, submit  # noqa: F401  (fixture)
 
 
@@ -70,3 +73,15 @@ def test_revoked_or_browser_phone_tokens_are_refused(hub):
     assert bearer(hub).delete(f"/v1/phones/{paired['phone_id']}").status_code == 200
     assert client.get("/v1/mobile/feed").status_code == 403
     assert phone(hub, "rphone_forged").get("/v1/mobile/feed").status_code == 403
+
+
+def test_the_feed_names_your_own_signed_out_machines(hub):
+    token = pair(hub)["token"]
+    beat = {"schema_version": 1, "worker_id": "laptop-b", "os": "linux", "sandbox": "container",
+            "sent_at": iso(hub.state.clock.now), "slots": {"total": 1, "busy": 0}, "tools": ["git"], "projects": [],
+            "adapters": [{"adapter": "codex", "version": "1", "account_alias": "chatgpt-plan", "state": "auth_failed",
+                          "egress": "provider_only", "login": "subscription"}]}
+    worker = TestClient(hub, base_url=HOST, headers={"Authorization": f"Bearer {worker_token_for('worker', 'laptop-b')}"})
+    assert worker.post("/v1/workers/heartbeat", json=beat).status_code == 200
+    feed = phone(hub, token).get("/v1/mobile/feed").json()
+    assert feed["signed_out"] == [{"worker_id": "laptop-b", "adapter": "codex"}] and feed["machines_live"] == 2
