@@ -63,6 +63,8 @@ ROUTES = {
     ("DELETE", "/v1/projects/{project}/context/{entry_id}"): ("member", "project-work"),
     ("PUT", "/v1/projects/{project}/settings"): ("member", "project-maintain"),
     ("PUT", "/v1/projects/{project}/access/{member_id}"): ("member", "project-maintain"),
+    ("GET", "/v1/accounts"): ("member", None),
+    ("POST", "/v1/accounts/{adapter}/resume"): ("member", None),  # own accounts only: in the handler
     ("GET", "/v1/pool"): ("viewer", None),
     ("PUT", "/v1/pool/{worker_id}"): ("member", None),  # consent rules are in relay.team
     ("PUT", "/v1/pool/{worker_id}/accounts/{adapter}"): ("member", None),

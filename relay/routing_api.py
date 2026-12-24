@@ -4,7 +4,7 @@ from typing import Literal
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import effort, profiles, routing, team
+from . import accounts, effort, profiles, routing, team
 
 KIND = Literal["docs", "tests", "bugfix", "review", "refactor", "feature", "investigate", "ops"]
 TIER = Literal["low", "medium", "high", "xhigh", "max"]
@@ -66,7 +66,8 @@ def install_routing(app, store, owner):
             result = {"routing": routing.routing_note(task, None, loaded)}
             if body.project and body.allowed_adapters:
                 fleet, notes = store._fleet_for(db, task, request.state.member["member_id"])
-                pairs, why = routing.evaluate(task, fleet, store._limits(db), store._now(), loaded)
+                pairs, why = routing.evaluate(task, fleet, store._limits(db), store._now(), loaded,
+                                              accounts.load(db, store._now()))
                 result["pairs"] = [{
                     "worker_id": w["worker_id"], "adapter": e["adapter"],
                     "model": (loaded.get(result["routing"]["kind"], {}).get("models") or {}).get(e["adapter"]),
@@ -77,6 +78,20 @@ def install_routing(app, store, owner):
 
 
 def install_fleet(app, store, owner):
+    @app.get("/v1/accounts", dependencies=owner)
+    def subscriptions(request: Request):
+        """Subscription logins with their machines, recent use and health."""
+        with store._transaction() as db:
+            store._refresh(db)
+            return accounts.overview(store, db, request.state.member)
+
+    @app.post("/v1/accounts/{adapter}/resume", dependencies=owner)
+    def resume(adapter: str, request: Request):
+        """A member lifts the stop on their own accounts after sorting it out with the provider."""
+        with store._transaction() as db:
+            accounts.resume(store, db, request.state.member["member_id"], adapter)
+        return {"resumed": adapter}
+
     @app.get("/v1/fleet", dependencies=owner)
     def fleet(request: Request):
         """Every worker's last heartbeat with liveness, plus active adapter limits: the Agents view."""
@@ -90,7 +105,7 @@ def install_fleet(app, store, owner):
                 "worker_id": hb["worker_id"], "live": now - received < routing.HEARTBEAT_TTL,
                 "last_heartbeat": routing.iso(received), "os": hb.get("os"), "sandbox": hb.get("sandbox"),
                 "slots": hb.get("slots"), "tools": hb.get("tools", []), "projects": hb.get("projects", []),
-                "adapters": [{k: a.get(k) for k in ("adapter", "version", "account_alias", "egress", "state")}
+                "adapters": [{k: a.get(k) for k in ("adapter", "version", "account_alias", "egress", "state", "login")}
                              | {"account": team.account_kind(db, hb["worker_id"], a)} for a in hb.get("adapters", [])],
                 "owner": team.device(db, hb["worker_id"])["owner_id"], "shared": team.device(db, hb["worker_id"])["shared"],
             } for hb, received in seen]

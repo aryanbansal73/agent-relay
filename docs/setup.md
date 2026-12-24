@@ -111,7 +111,35 @@ worker/target/release/relay-worker serve --config .relay/worker.json
 
 The machine shows as **Connected** on the Machines tab, and its agents appear on Agents. The full configuration reference is in [worker/README.md](../worker/README.md).
 
-**Codex and budgets:** the hub only gives a task with a dollar budget to an agent that can enforce a hard cap. Claude Code can (`--max-budget-usd`); the Codex CLI cannot, so in this version Codex only takes tasks through the [macOS subscription route](macos.md). If you want Codex on paid API tasks with a soft cap, that is a policy change to make deliberately.
+### Use your Claude subscription
+
+Run `claude setup-token`, approve it in the browser, and save the token it prints in its own file with `chmod 600`. It lasts a year. In `worker.json`, set the Claude credential to that file and change its `env`:
+
+```json
+"credential": {"env": "CLAUDE_CODE_OAUTH_TOKEN", "file": "/home/you/.config/relay/claude.token"}
+```
+
+- The token is yours alone. Only run your own tasks with it: leave the login marked personal, and never mark it as an org account. Anthropic [does not allow](https://code.claude.com/docs/en/legal-and-compliance) routing other people's requests through a subscription, so everyone brings their own login or API key.
+- Tasks count against your plan's usage limits. The dollar cap still stops a run, but it is Claude Code's estimate, not a bill.
+- The worker runs Claude Code in safe mode with no settings files and no MCP servers, because `--bare` ignores subscription tokens. Hooks, CLAUDE.md and skills in the checkout stay off either way.
+
+### Use your ChatGPT plan for Codex
+
+Codex keeps one sign-in file per machine, and renews it as it runs. Give the worker its own sign-in, apart from the one you use yourself:
+
+```sh
+mkdir -p -m 700 ~/.config/relay/codex
+CODEX_HOME=~/.config/relay/codex codex -c cli_auth_credentials_store='"file"' login
+```
+
+```json
+"egress": ["chatgpt.com:443", "auth.openai.com:443"],
+"credential": {"env": "CODEX_AUTH_JSON", "file": "/home/you/.config/relay/codex/auth.json"}
+```
+
+Sign in again on every machine: OpenAI says not to [share one `auth.json`](https://learn.chatgpt.com/docs/auth/ci-cd-auth) between machines or jobs, so the worker needs `"slots": 1` with it. OpenAI recommends API keys for most automation, and this sign-in for trusted private use only.
+
+**Codex and budgets:** the hub only gives a task with a dollar budget to an agent that can enforce a hard cap. Claude Code can (`--max-budget-usd`); the Codex CLI cannot, so in this version Codex takes tasks only on a ChatGPT plan, either as above or through the [macOS subscription route](macos.md). If you want Codex on paid API tasks with a soft cap, that is a policy change to make deliberately.
 
 ## 7. Add another machine, Tailscale style
 

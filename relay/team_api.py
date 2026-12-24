@@ -206,6 +206,10 @@ def install_team(app, dash, store, hub, owner):
             out = []
             for r in db.execute("SELECT * FROM notifications WHERE member_id = ? ORDER BY id DESC LIMIT 100",
                                 (me(request)["member_id"],)):
+                if r["task_id"] is None:  # about the member's own account, not a task
+                    out.append({"id": r["id"], "kind": r["kind"], "task_id": None, "actor": None,
+                                "created": r["created"], "read": bool(r["read"]), "title": ""})
+                    continue
                 task, _, _ = access.find_task(db, r["task_id"])
                 if task and access.sees_task(db, me(request), task):  # access may have ended since
                     out.append({"id": r["id"], "kind": r["kind"], "task_id": r["task_id"], "actor": r["actor"],
@@ -325,7 +329,7 @@ def install_team(app, dash, store, hub, owner):
                 out.append(dict(item, mine=mine, live=now - received < routing.HEARTBEAT_TTL,
                                 sandbox=heartbeat.get("sandbox"), serves=heartbeat.get("projects", []),
                                 lent_today=team.lent_today(db, worker_id, now),
-                                adapters=[{"adapter": a["adapter"], "account_alias": a.get("account_alias"),
+                                adapters=[{"adapter": a["adapter"], "account_alias": a.get("account_alias"), "login": a.get("login"),
                                            "state": a.get("state"), "account": team.account_kind(db, worker_id, a)}
                                           for a in heartbeat.get("adapters", [])]))
             return out

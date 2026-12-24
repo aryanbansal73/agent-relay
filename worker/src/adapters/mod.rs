@@ -142,7 +142,9 @@ pub fn categorize(text: &str) -> (FailureCategory, bool) {
     let any = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
     if any(&["429", "rate limit", "usage limit", "quota"]) {
         (FailureCategory::RateLimited, true)
-    } else if any(&["401", "403", "invalid api key", "authentication", "not logged in", "unauthorized"]) {
+    } else if any(&["401", "403", "invalid api key", "authentication", "not logged in", "unauthorized",
+        // A suspended account or organization.
+        "has been disabled", "has been suspended", "has been banned", "has been deactivated"]) {
         (FailureCategory::AuthFailed, false)
     } else if any(&["budget"]) {
         (FailureCategory::BudgetExhausted, false)
@@ -199,6 +201,8 @@ pub struct Invocation {
     pub report_file: Option<PathBuf>,
     /// Directories to create under the job's home before the run.
     pub home_dirs: Vec<PathBuf>,
+    /// Private files (mode 600) to write under the job's home before the run.
+    pub home_files: Vec<(PathBuf, String)>,
 }
 
 pub struct InvocationContext<'a> {
@@ -223,7 +227,7 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     for p in &cfg.ro_paths {
         inv.ro_binds.push((p.clone(), p.clone()));
     }
-    if let Some((name, secret)) = &ctx.credential {
+    if let Some((name, secret)) = ctx.credential.as_ref().filter(|(name, _)| name != codex::LOGIN_ENV) {
         inv.env.push((name.clone(), secret.clone()));
     }
     if let Some(hub) = &ctx.memory_hub {
@@ -451,6 +455,7 @@ pub(crate) mod tests {
             ("Claude usage limit reached|1797667200", RateLimited, true),
             ("Quota exceeded for this month", RateLimited, true),
             ("HTTP 401", AuthFailed, false),
+            ("This organization has been disabled.", AuthFailed, false),
             ("403 Forbidden", AuthFailed, false),
             ("Invalid API key · Please run /login", AuthFailed, false),
             ("Authentication failed", AuthFailed, false),

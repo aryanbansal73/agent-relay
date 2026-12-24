@@ -58,6 +58,7 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
         destinations: cfg.destinations(),
         report_file: None,
         home_dirs: vec![],
+        home_files: vec![],
     }
 }
 

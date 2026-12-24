@@ -290,14 +290,14 @@ def test_p2_handoff_reproduces_the_failure_through_the_sandbox_and_stays_in_its_
 CLAUDE_KEY_ENV = "ANTHROPIC_API_KEY"
 
 
-def fake_claude_adapter(base_dir, root, name="claude-code"):
+def fake_claude_adapter(base_dir, root, name="claude-code", env=CLAUDE_KEY_ENV):
     """A kind claude-code adapter backed by tests/fixtures/fake_claude.py and a fake credential."""
     binary = e2e.install_fake("claude", base_dir / "bin")
     secret = "sk-ant-relaytest-" + uuid.uuid4().hex
     key = e2e.secret_file(root / "creds" / f"{name}.key", secret)
     config = {"adapter": name, "kind": "claude-code", "account_alias": "relay-test-claude", "binary": str(binary),
               "tested_versions": ["2.1.12"], "egress": ["api.anthropic.com:443"],
-              "credential": {"env": CLAUDE_KEY_ENV, "file": str(key)}}
+              "credential": {"env": env, "file": str(key)}}
     return config, secret
 
 
@@ -328,6 +328,47 @@ def assert_secret_absent(secret, hub, *texts, paths=()):
                 blobs.append(item.read_bytes())
     for blob in blobs:
         assert secret.encode() not in blob
+
+
+def test_claude_runs_on_a_subscription_token_without_an_api_key(world, relay_worker, base_dir, fixture_repo):
+    root, hub = world
+    repo, head = own_repo(root, fixture_repo)
+    claude, secret = fake_claude_adapter(base_dir, root, env="CLAUDE_CODE_OAUTH_TOKEN")
+    worker = Worker(relay_worker, hub, root, projects={"parser-demo": repo}, adapters=[claude])
+    worker.heartbeat()
+    current = hub.submit(task(base_commit=head, objective="Fix the failing parser test [scenario:leak]",
+                              allowed_adapters=["claude-code"]), "claude-login")
+    hub.approve(current)
+    out = worker.run_once()
+    done = hub.plan(current["task_id"])
+    assert done["status"] == "review", done["events"]
+    assert result_event(done)["result"]["outcome"] == "patch"
+    assert_secret_absent(secret, hub, json.dumps(done), json.dumps(out), worker.last_stderr)
+
+
+def test_codex_runs_on_a_chatgpt_sign_in_and_keeps_the_renewed_tokens(world, relay_worker, base_dir, fixture_repo):
+    root, hub = world
+    repo, head = own_repo(root, fixture_repo)
+    codex, _ = fake_codex_adapter(base_dir, root)
+    refresh = "rt-relaytest-" + uuid.uuid4().hex
+    login = {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": "2026-12-24T00:00:00Z", "tokens": {
+        "id_token": "id-" + refresh, "access_token": "at-" + refresh, "refresh_token": refresh, "account_id": "acc-1"}}
+    path = e2e.secret_file(root / "creds" / "auth.json", json.dumps(login, indent=2))
+    codex.update(account_alias="chatgpt-plan", egress=["chatgpt.com:443", "auth.openai.com:443"],
+                 credential={"env": "CODEX_AUTH_JSON", "file": str(path)})
+    worker = Worker(relay_worker, hub, root, projects={"parser-demo": repo}, adapters=[codex], keep_jobs=False)
+    assert worker.probe()["adapters"][0]["login"] == "subscription"
+    worker.heartbeat()
+    # The task has a dollar limit, which a plan does not need Codex to enforce.
+    current = hub.submit(task(base_commit=head, objective="Review the last commit", allowed_adapters=["codex"]), "codex-login")
+    assert current["plan"]["adapter"] == "codex", current["plan"]
+    hub.approve(current)
+    out = worker.run_once()
+    done = hub.plan(current["task_id"])
+    assert done["status"] == "review", done["events"]
+    saved = json.loads(path.read_text())
+    assert saved["tokens"]["refresh_token"] == refresh + "-renewed" and path.stat().st_mode & 0o777 == 0o600
+    assert_secret_absent(refresh, hub, json.dumps(done), json.dumps(out), worker.last_stderr)
 
 
 def test_p3_fake_claude_returns_a_patch_and_test_evidence_and_a_second_agent_reviews_it(

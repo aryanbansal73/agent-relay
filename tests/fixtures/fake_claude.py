@@ -36,10 +36,14 @@ import urllib.error
 import urllib.request
 
 VERSION = "2.1.12"
-CREDENTIAL_ENV = "ANTHROPIC_API_KEY"
+LOGIN = "CLAUDE_CODE_OAUTH_TOKEN" in os.environ
+CREDENTIAL_ENV = "CLAUDE_CODE_OAUTH_TOKEN" if LOGIN else "ANTHROPIC_API_KEY"
 SESSION = "fake-session-0001"
+# Bare mode never reads a subscription token, as in the real CLI.
+ISOLATION = ["--safe-mode", "--strict-mcp-config", "--setting-sources", "", "--tools",
+             "Read,Edit,Write,Glob,Grep,Bash", "--no-session-persistence"] if LOGIN else ["--bare"]
 EXPECTED = [
-    "--bare", "-p", None, "--output-format", "stream-json", "--verbose",
+    *ISOLATION, "-p", None, "--output-format", "stream-json", "--verbose",
     "--permission-mode", "dontAsk", "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(python3 -m pytest *)",
     "--max-budget-usd", None,
 ]

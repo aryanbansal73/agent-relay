@@ -289,6 +289,8 @@ def account_kind(db, worker_id, entry):
     """`org` only while the login is still the one its owner declared. Anything else is personal."""
     if entry.get("egress") == "none":
         return "local"  # a local model: no account at all
+    if entry.get("login") == "subscription":
+        return "personal"  # a plan belongs to one person, whatever anyone declares
     row = db.execute("SELECT * FROM accounts WHERE worker_id = ? AND adapter = ?",
                      (worker_id, entry["adapter"])).fetchone()
     return row["kind"] if row and row["account_alias"] == entry.get("account_alias") else "personal"
@@ -333,6 +335,10 @@ def share_device(store, db, actor, worker_id, shared, projects=None, daily_tasks
 def set_account(store, db, actor, worker_id, adapter, alias, kind):
     if device(db, worker_id)["owner_id"] != actor["member_id"]:
         raise Denied("Only the device's owner can say whose account this is")
+    row = db.execute("SELECT heartbeat FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+    if kind == "org" and row and any(a["adapter"] == adapter and a.get("login") == "subscription"
+                                     for a in json.loads(row["heartbeat"])["adapters"]):
+        raise ValueError("A subscription belongs to one person and runs only their tasks. Use an API key for team work.")
     db.execute("""INSERT INTO accounts VALUES (?, ?, ?, ?) ON CONFLICT (worker_id, adapter) DO UPDATE SET
                   account_alias = excluded.account_alias, kind = excluded.kind""", (worker_id, adapter, alias, kind))
     audit(db, store._now(), actor["member_id"], "account.kind", worker_id, adapter=adapter, account=alias, kind=kind)
