@@ -280,3 +280,11 @@ mod untrusted_read_tests {
         assert!(read_untrusted_file(d.path(), Path::new("missing"), 1000).is_none());
     }
 }
+
+/// `n` random bytes from the OS, as lowercase hex.
+pub fn random_hex(n: usize) -> String {
+    use std::io::Read;
+    let mut b = vec![0u8; n];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("read /dev/urandom");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
