@@ -125,7 +125,7 @@ Separately, one real Claude task and one real ChatGPT task have run on the Mac. 
 
 ## What is left
 
-1. **Make the hub reachable.** Put both devices and the hub on one private network such as Tailscale, and start the hub with `--worker-listen`. Until then no second device can connect.
+1. **Make the hub reachable.** Put both devices and the hub on one private network such as Tailscale, and start the hub with `--worker-listen`. [Always on](always-on.md) does this with one command. Until then no second device can connect.
 2. **Try it on two real devices**, one on each plan.
 3. **Approve instead of pasting.** Let a new device show a short code that you approve on the dashboard or phone, as t3code does. This follows the OAuth device flow ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) for our own hub. Pairing codes work today, so this is comfort, not a blocker.
 4. **Show sign-in end dates on the Machines page**, so a year-old Claude token does not run out unnoticed.

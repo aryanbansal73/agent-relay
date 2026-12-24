@@ -1,108 +1,101 @@
-"""Run the hub as an always-on service (docs/backend-roadmap.md, step 9).
+"""Keep the hub running: write a systemd or launchd service for it (docs/always-on.md).
 
-`python -m relay service` writes a launchd agent on macOS or a systemd user unit on Linux that
-starts `relay serve` at login, restarts it if it exits and logs to STATE/hub.log. It runs as you,
-from this checkout and this Python, with the serve options given after `--`. It only writes the
-file and prints the command that loads it, so nothing starts behind your back.
+It only writes one file and prints what to run. It never starts, stops or replaces a running hub.
 """
-import platform
-import shlex
+import json
+import plistlib
+import shutil
+import subprocess
 import sys
+from ipaddress import ip_address
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 LABEL = "dev.agentrelay.hub"
+MAC_TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 
 
-def command(state: Path, port: int, serve_args) -> list[str]:
-    return [sys.executable, "-m", "relay", "--port", str(port), "--state", str(state.resolve()), "serve",
-            *serve_args]
+class ServiceProblem(ValueError):
+    pass
 
 
-def launchd_plist(argv, workdir: Path, log: Path) -> str:
-    args = "\n".join(f"    <string>{escape(a)}</string>" for a in argv)
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-{args}
-  </array>
-  <key>WorkingDirectory</key>
-  <string>{escape(str(workdir))}</string>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>ThrottleInterval</key>
-  <integer>10</integer>
-  <key>Umask</key>
-  <integer>63</integer>
-  <key>StandardOutPath</key>
-  <string>{escape(str(log))}</string>
-  <key>StandardErrorPath</key>
-  <string>{escape(str(log))}</string>
-</dict>
-</plist>
-"""
+def tailnet(run=subprocess.run):
+    """(DNS name, IPv4 address) of this computer on its tailnet."""
+    binary = shutil.which("tailscale") or (MAC_TAILSCALE if Path(MAC_TAILSCALE).exists() else None)
+    if not binary:
+        raise ServiceProblem("Tailscale is not installed on this computer: https://tailscale.com/download")
+    try:
+        out = run([binary, "status", "--json"], capture_output=True, text=True, timeout=15)
+        status = json.loads(out.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ServiceProblem("Tailscale did not answer. Is it running?") from None
+    me = status.get("Self") or {}
+    name = (me.get("DNSName") or "").rstrip(".").lower()
+    address = next((a for a in me.get("TailscaleIPs") or [] if ip_address(a).version == 4), None)
+    if status.get("BackendState") != "Running" or not name or not address:
+        raise ServiceProblem("This computer is not signed in to Tailscale: run `tailscale up`")
+    return name, address
 
 
-def systemd_unit(argv, workdir: Path, log: Path) -> str:
+def arguments(state, port, *, python=sys.executable, name=None, address=None, worker_port=8766, extra=()):
+    args = [python, "-m", "relay", "--port", str(port), "--state", str(Path(state).resolve()), "serve"]
+    if name:
+        args += ["--origin", f"https://{name}", "--rp-id", name, "--worker-listen", f"{address}:{worker_port}"]
+    return [*args, *extra]
+
+
+def _quote(value):
+    """One word of a systemd command line."""
+    if any(ord(c) < 32 for c in value):
+        raise ServiceProblem("A path or option has a control character in it")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+
+
+def systemd(args, code):
+    # Working directory: a path, not a word, so only % is special there.
     return f"""[Unit]
 Description=Agent Relay hub
-After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-WorkingDirectory={workdir}
-ExecStart={shlex.join(argv)}
-Restart=on-failure
-RestartSec=10
+WorkingDirectory={str(code).replace("%", "%%")}
+ExecStart={" ".join(map(_quote, args))}
+Restart=always
+RestartSec=5
 UMask=0077
-StandardOutput=append:{log}
-StandardError=append:{log}
-NoNewPrivileges=true
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target
 """
 
 
-def install(state: Path, port: int, serve_args, *, system=None, home=None):
-    """Write the service file. Returns (path, the command that loads it)."""
-    system = system or platform.system()
-    home = Path(home or Path.home())
-    workdir = Path(__file__).resolve().parent.parent
-    log = state.resolve() / "hub.log"
-    argv = command(state, port, serve_args)
-    if system == "Darwin":
-        path = home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
-        text = launchd_plist(argv, workdir, log)
-        load = f"launchctl bootstrap gui/$(id -u) {shlex.quote(str(path))}"
-    elif system == "Linux":
-        path = home / ".config" / "systemd" / "user" / "agent-relay-hub.service"
-        text = systemd_unit(argv, workdir, log)
-        load = "systemctl --user daemon-reload && systemctl --user enable --now agent-relay-hub"
-    else:
-        raise ValueError(f"No service manager support for {system}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    path.chmod(0o644)
-    return path, load
+def launchd(args, code, log):
+    return plistlib.dumps({
+        "Label": LABEL, "ProgramArguments": args, "WorkingDirectory": str(code), "RunAtLoad": True,
+        "KeepAlive": True, "ThrottleInterval": 5, "Umask": 0o077, "ProcessType": "Background",
+        "StandardOutPath": str(log), "StandardErrorPath": str(log)}).decode()
 
 
-def main(args):
-    serve_args = list(args.serve_args)
-    if serve_args[:1] == ["--"]:
-        serve_args = serve_args[1:]
-    path, load = install(args.state, args.port, serve_args)
-    print(f"Wrote {path}")
-    print("Stop any hub you started by hand, then load it with:")
-    print(f"  {load}")
-    if platform.system() == "Darwin":
-        print(f"Stop it with: launchctl bootout gui/$(id -u)/{LABEL}")
+def plan(state, args, *, system=sys.platform, home=None):
+    """(file, its text, the commands that start it) for this computer."""
+    home, code = Path(home or Path.home()), Path(__file__).resolve().parent.parent
+    if system == "darwin":
+        file = home / "Library/LaunchAgents" / f"{LABEL}.plist"
+        return file, launchd(args, code, Path(state).resolve() / "hub.log"), [
+            f"launchctl bootstrap gui/$(id -u) '{file}'"]
+    if system.startswith("linux"):
+        file = home / ".config/systemd/user/agent-relay-hub.service"
+        return file, systemd(args, code), [
+            "sudo loginctl enable-linger $USER    # keep it running when you are logged out",
+            "systemctl --user daemon-reload", "systemctl --user enable --now agent-relay-hub"]
+    raise ServiceProblem("Services are supported on Linux and macOS")
+
+
+def write(file, text):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with file.open("x") as stream:
+            stream.write(text)
+    except FileExistsError:
+        if file.read_text() != text:
+            raise ServiceProblem(f"{file} exists and is different. Compare it with --print, then move it away yourself") from None

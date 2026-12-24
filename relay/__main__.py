@@ -214,6 +214,11 @@ def main():
     to_postgres = database_commands.add_parser("to-postgres", help="copy everything to PostgreSQL and use it from now on")
     to_postgres.add_argument("url", help="postgresql://USER@HOST/NAME, or - to read a URL with a password from standard input")
     database_commands.add_parser("to-sqlite", help="copy everything back to SQLite files and use them from now on")
+    service_parser = commands.add_parser("service", help="write a service that keeps the hub running (systemd or launchd)")
+    service_parser.add_argument("--tailscale", action="store_true",
+                                help="let your other devices reach the hub over your tailnet")
+    service_parser.add_argument("--print", action="store_true", dest="print_only", help="show the file, write nothing")
+    service_parser.add_argument("extra", nargs="*", metavar="-- OPTION", help="further `serve` options, after --")
     args = parser.parse_args()
     state = args.state
     dbs.configure(state)
@@ -240,8 +245,22 @@ def main():
         return
 
     if args.command == "service":
-        from . import service as service_module
-        service_module.main(args)
+        from . import service
+        try:
+            name, address = service.tailnet() if args.tailscale else (None, None)
+            file, text, start = service.plan(state, service.arguments(state, args.port, name=name, address=address,
+                                                                      extra=args.extra))
+            if args.print_only:
+                print(text)
+                return
+            service.write(file, text)
+        except service.ServiceProblem as problem:
+            parser.error(str(problem))
+        print(f"Wrote {file}\nNothing is running from it yet. To start it:\n")
+        for line in [*start, *([f"tailscale serve --bg {args.port}"] if name else [])]:
+            print(f"  {line}")
+        if name:
+            print(f"\nThen open https://{name} on any device of your tailnet. Other machines join at https://{address}:8766")
         return
     if args.command == "owner-token":
         try:
