@@ -154,8 +154,6 @@ def main():
     serve_parser.add_argument("--telegram-token-file", type=Path, help="file holding a Telegram bot token")
     serve_parser.add_argument("--telegram-chat-id", help="Telegram chat that receives approval pointers")
     serve_parser.add_argument("--slack-webhook-file", type=Path, help="file holding a Slack incoming webhook URL")
-    service = commands.add_parser("service", help="write a launchd (macOS) or systemd (Linux) service that keeps the hub running")
-    service.add_argument("serve_args", nargs=argparse.REMAINDER, help="serve options after --, e.g. -- --worker-listen")
     moves = commands.add_parser("owner-token", help="move the owner token into the macOS Keychain or back to STATE/owner")
     moves.add_argument("move", choices=["to-keychain", "to-file"])
     serve_parser.add_argument("--otlp-endpoint", metavar="URL",
