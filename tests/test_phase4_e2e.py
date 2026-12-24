@@ -15,7 +15,6 @@ import json
 import os
 import re
 import signal
-import sqlite3
 import ssl
 import subprocess
 import sys
@@ -30,7 +29,7 @@ import pytest
 import uvicorn
 
 import rust_e2e as e2e
-from relay import ca as relay_ca
+from relay import ca as relay_ca, db as dbs
 from relay.api import create_app
 from relay.device_api import create_worker_app
 from relay.gateway import ThreadedGateway, server_context
@@ -118,7 +117,7 @@ class TlsHub(Hub):
 
     def heartbeats(self):
         """The latest heartbeat of every worker, as the hub stored them."""
-        with closing(sqlite3.connect(self.state / "hub.sqlite")) as db:
+        with closing(dbs.connect(self.state / "hub.sqlite")) as db:
             return {json.loads(h)["worker_id"]: json.loads(h) for (h,) in db.execute("SELECT heartbeat FROM workers")}
 
 
@@ -249,9 +248,9 @@ def test_pair_enroll_approve_then_heartbeat_and_run_a_task_over_mutual_tls(world
     assert done["status"] == "review" and done["attempts"] == 1
     assert result_event(done)["result"]["handoff_id"] == e2e.handoff_id("claude-code", out["attempt_id"])
     # The lease was recorded against this device by the worker listener.
-    with closing(sqlite3.connect(str(hub.state / "hub.sqlite") + ".devices.sqlite")) as db:
+    with closing(dbs.connect(str(hub.state / "hub.sqlite") + ".devices.sqlite")) as db:
         assert db.execute("SELECT worker_id FROM device_leases WHERE lease_id = ?",
-                          (out["lease_id"],)).fetchone() == ("desktop-a",)
+                          (out["lease_id"],)).fetchone()[0] == "desktop-a"
 
 
 def test_the_owner_listener_does_not_accept_the_enrolled_device_or_a_wrong_pin(world, relay_worker, fixture_repo):
@@ -571,3 +570,70 @@ def test_two_devices_on_one_claude_plan_share_one_account_and_split_the_work(wor
     assert account["runs_5h"] == 2 and account["tokens_5h"] > 0 and account["state"] == "ok"
     for secret in (secret_a, secret_b):
         assert secret.encode() not in hub.raw_state()
+
+# Two devices, each signed in to its own plan with OAuth. No API key and no hub token anywhere.
+
+
+def sign_in(worker, adapter, typed, *extra):
+    env = dict(os.environ, ANTHROPIC_API_KEY="sk-ant-api-not-this", OPENAI_API_KEY="sk-not-this")
+    return subprocess.run([str(worker.binary), "login", "--config", str(worker.config_path), "--adapter", adapter, *extra],
+                          input=typed + "\n", capture_output=True, text=True, timeout=60, env=env)
+
+
+def sign_ins(worker):
+    out = subprocess.run([str(worker.binary), "login", "--config", str(worker.config_path), "--status"],
+                         capture_output=True, text=True, timeout=60)
+    return out.returncode, out.stdout
+
+
+def test_two_devices_signed_in_with_oauth_work_at_the_same_time(world, relay_worker, base_dir, fixture_repo):
+    root, hub = world
+    _, head = fixture_repo
+    creds = {name: root / name / "creds" for name in ("desktop-a", "laptop-b")}
+    claude = {"adapter": "claude-code", "kind": "claude-code", "account_alias": "claude-plan",
+              "binary": str(e2e.install_fake("claude", base_dir / "bin")), "tested_versions": ["2.1.12"],
+              "egress": ["api.anthropic.com:443"],
+              "credential": {"env": "CLAUDE_CODE_OAUTH_TOKEN", "file": str(creds["desktop-a"] / "claude.token")}}
+    codex = {"adapter": "codex", "kind": "codex", "account_alias": "chatgpt-plan",
+             "binary": str(e2e.install_fake("codex", base_dir / "bin")), "tested_versions": ["0.80.0"],
+             "egress": ["chatgpt.com:443", "auth.openai.com:443"],
+             "credential": {"env": "CODEX_AUTH_JSON", "file": str(creds["laptop-b"] / "auth.json")}}
+    a = enrolled(world, relay_worker, fixture_repo, worker_id="desktop-a", adapters=[claude])
+    b = enrolled(world, relay_worker, fixture_repo, worker_id="laptop-b", adapters=[codex])
+    assert "token_file" not in a.config and "token_file" not in b.config
+    assert sign_ins(a)[0] == 1 and "not signed in" in sign_ins(b)[1]
+
+    # Each device signs in for itself with the provider's own CLI. Mistakes and cancelling change nothing.
+    token, account = "sk-ant-oat01-" + uuid.uuid4().hex * 2, uuid.uuid4().hex
+    refused = sign_in(a, "claude-code", "sk-ant-api03-" + uuid.uuid4().hex * 2)
+    assert refused.returncode == 2 and "API key" in refused.stderr and not (creds["desktop-a"] / "claude.token").exists()
+    assert sign_in(b, "codex", "", "--device").returncode == 2 and not list(creds["laptop-b"].iterdir())
+    for worker, adapter, typed, extra in ((a, "claude-code", token, []), (b, "codex", account, ["--device"])):
+        done = sign_in(worker, adapter, typed, *extra)
+        assert done.returncode == 0, done.stderr
+        assert typed not in done.stdout + done.stderr and sign_ins(worker)[0] == 0
+        assert not any(typed in line for line in sign_ins(worker)[1].splitlines())
+    saved = creds["laptop-b"] / "auth.json"
+    assert [p.stat().st_mode & 0o777 for p in (creds["desktop-a"] / "claude.token", saved)] == [0o600, 0o600]
+
+    a.heartbeat(), b.heartbeat()
+    first = hub.submit(task(base_commit=head, objective="Talk [scenario:chatter] [seconds:6]", allowed_adapters=["claude-code"]), "oauth-a")
+    second = hub.submit(task(base_commit=head, objective="Review the last commit [seconds:6]", allowed_adapters=["codex"]), "oauth-b")
+    assert [t["plan"]["worker_id"] for t in (first, second)] == ["desktop-a", "laptop-b"]
+    hub.approve(first), hub.approve(second)
+    runs = [w.popen("run-once") for w in (a, b)]
+
+    def both():
+        return [hub.plan(t["task_id"])["status"] for t in (first, second)] == ["running", "running"]
+    assert e2e.wait_for(both, timeout=30), "the two devices never ran at the same time"
+    printed = [process.communicate(timeout=120) for process in runs]
+    assert [process.returncode for process in runs] == [0, 0], printed
+    for current in (first, second):
+        done = hub.plan(current["task_id"])
+        assert done["status"] == "review", done["events"]
+
+    # The renewed ChatGPT sign-in stays on its device, and the hub never saw either plan's tokens.
+    assert json.loads(saved.read_text())["tokens"]["refresh_token"] == f"rt-{account}-renewed"
+    seen = hub.raw_state() + repr(printed).encode()
+    assert token.encode() not in seen and account.encode() not in seen
+    assert not (creds["desktop-a"] / "auth.json").exists() and not (creds["laptop-b"] / "claude.token").exists()

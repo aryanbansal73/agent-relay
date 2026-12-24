@@ -199,6 +199,11 @@ def main():
     if args == ["--version"]:
         print(f"{VERSION} (Claude Code)")
         return 0
+    if args == ["setup-token"]:  # the owner's sign-in: the token is printed, not saved
+        if any(name in os.environ for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")):
+            return 1
+        print("Open the browser to sign in. Your token was printed.")
+        return 0
     if not check_argv(args):
         result(f"fake claude: unexpected invocation {args!r}", error=True)
         return 1

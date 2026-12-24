@@ -21,7 +21,7 @@ import os
 import re
 import subprocess
 import sys
-
+import time
 import urllib.error
 import urllib.request
 
@@ -107,6 +107,17 @@ def main():
         print(f"codex-cli {VERSION}")
         return 0
     auth = os.path.join(os.environ.get("CODEX_HOME", ""), "auth.json")
+    if args[:3] == ["-c", 'cli_auth_credentials_store="file"', "login"]:  # the owner's sign-in
+        if args[3:] != ["--device-auth"] or os.path.exists(auth) or "OPENAI_API_KEY" in os.environ:
+            return 1
+        account = sys.stdin.readline().strip()
+        if not account:  # cancelled in the browser
+            return 1
+        with open(auth, "w") as stream:
+            json.dump({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": "2026-12-24T00:00:00Z", "tokens": {
+                "id_token": "id-" + account, "access_token": "at-" + account, "refresh_token": "rt-" + account,
+                "account_id": "acc-" + account}}, stream)
+        return 0
     login = json.load(open(auth)) if os.path.isfile(auth) else None
     if login and args[8:8 + len(LOGIN_FLAGS)] != LOGIN_FLAGS:
         emit({"type": "error", "message": f"fake codex: unexpected sign-in flags {args!r}"})
@@ -128,6 +139,7 @@ def main():
         emit({"type": "turn.failed", "error": {"message": "401 Unauthorized: invalid api key"}})
         return 1
     scenario = tags.get("scenario", "review")
+    time.sleep(int(tags.get("seconds", "0")))
     text = memory_probe(tags) if scenario == "memory-probe" else review()
     emit({"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": text}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 2048, "cached_input_tokens": 0, "output_tokens": 256}})

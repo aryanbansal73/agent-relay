@@ -19,6 +19,7 @@ pub mod identity;
 pub mod launcher;
 pub mod lease_clock;
 pub mod local_agent;
+pub mod login;
 pub mod memory_forward;
 pub mod redact;
 pub mod renew;

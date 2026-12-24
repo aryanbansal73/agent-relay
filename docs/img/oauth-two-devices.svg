@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 430" role="img" aria-label="Two devices, each signed in to a provider by itself, connect to one hub with their own certificates" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2933">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#52606d"/></marker></defs>
+  <rect width="860" height="430" fill="#ffffff"/>
+  <g fill="#f5f7fa" stroke="#9aa5b1">
+    <rect x="290" y="20" width="280" height="84" rx="8"/>
+    <rect x="30" y="180" width="360" height="110" rx="8"/>
+    <rect x="470" y="180" width="360" height="110" rx="8"/>
+  </g>
+  <g fill="#ffffff" stroke="#9aa5b1">
+    <rect x="70" y="366" width="280" height="44" rx="8"/>
+    <rect x="510" y="366" width="280" height="44" rx="8"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="430" y="48" font-weight="600">Hub</text>
+    <text x="430" y="70">tasks, approvals, account names</text>
+    <text x="430" y="90" fill="#52606d">no Claude or ChatGPT tokens</text>
+    <text x="210" y="206" font-weight="600">Device A: worker</text>
+    <text x="210" y="230">own Claude sign-in, file only you can read</text>
+    <text x="210" y="252">own device certificate, renewed daily</text>
+    <text x="210" y="276" fill="#52606d">runs the official Claude Code</text>
+    <text x="650" y="206" font-weight="600">Device B: worker</text>
+    <text x="650" y="230">own ChatGPT sign-in, file only you can read</text>
+    <text x="650" y="252">own device certificate, renewed daily</text>
+    <text x="650" y="276" fill="#52606d">runs the official Codex CLI</text>
+    <text x="210" y="393">Anthropic</text>
+    <text x="650" y="393">OpenAI</text>
+  </g>
+  <g stroke="#52606d" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <path d="M210 180L350 106"/><path d="M650 180L510 106"/>
+    <path d="M210 290L210 364"/><path d="M650 290L650 364"/>
+  </g>
+  <g fill="#52606d">
+    <text x="120" y="142">mutual TLS</text><text x="664" y="142">mutual TLS</text>
+    <text x="222" y="332">OAuth, straight to the provider</text><text x="638" y="332" text-anchor="end">OAuth, straight to the provider</text>
+  </g>
+</svg>
