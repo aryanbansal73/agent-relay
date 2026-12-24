@@ -181,6 +181,13 @@ pub(crate) fn profile(read: &[PathBuf], write: &[PathBuf], proxy_port: Option<u1
     for r in read.iter().chain(write) {
         p.push_str(&format!("  (subpath {})\n", sb_str(&r.to_string_lossy())));
     }
+    // The directory that holds each read-only path may be listed (names only, not opened):
+    // Python's importer lists a sys.path entry before importing a package from it.
+    for r in read {
+        if let Some(parent) = r.parent().filter(|p| *p != Path::new("/")) {
+            p.push_str(&format!("  (literal {})\n", sb_str(&parent.to_string_lossy())));
+        }
+    }
     p.push_str(")\n(allow file-write*\n  (literal \"/dev/null\")\n");
     for w in write {
         p.push_str(&format!("  (subpath {})\n", sb_str(&w.to_string_lossy())));
