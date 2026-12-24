@@ -202,17 +202,21 @@ def install_feed(app, dash, store, owner):
     @app.get("/v1/mobile/feed", dependencies=owner)
     def feed(request: Request):
         """Everything the phone's home screen needs in one small call."""
-        from . import control, routing
+        from . import control, routing, team
         me = request.state.member
         items = [feed_item(store.get(task_id)) for task_id in dash.visible_ids(me, limit=60)]
         mine = dash.needing(me, [i["task_id"] for i in items if i["status"] in NEEDS_YOU])
         with store._transaction() as db:
             paused = control.paused(db)
             now = store._now()
-            live = [hb["worker_id"] for hb, received in store._fleet(db) if now - received < routing.HEARTBEAT_TTL]
+            live = [hb for hb, received in store._fleet(db) if now - received < routing.HEARTBEAT_TTL]
+            # Only the machine's owner can sign it in again.
+            signed_out = [{"worker_id": hb["worker_id"], "adapter": a["adapter"]} for hb in live
+                          if team.device(db, hb["worker_id"])["owner_id"] == me["member_id"]
+                          for a in hb["adapters"] if a["state"] == "auth_failed"]
         return {
             "needs_you": [i for i in items if i["task_id"] in mine],
             "active": [i for i in items if i["task_id"] not in mine and i["stage"] != "done"],
             "recent": [i for i in items if i["stage"] == "done"][:30],
-            "paused": paused, "machines_live": len(live) + 1, "server_time": routing.iso(now),
+            "paused": paused, "machines_live": len(live) + 1, "signed_out": signed_out, "server_time": routing.iso(now),
         }

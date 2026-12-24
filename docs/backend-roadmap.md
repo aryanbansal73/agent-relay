@@ -13,7 +13,7 @@ Priority is value to the owner divided by effort and risk.
 | # | Step | Why | Effort | Status |
 |---|------|-----|--------|--------|
 | 1 | Live updates stream (`GET /v1/stream`, server-sent events) | The dashboard and phone see changes in about a second instead of polling every 5 s | Small | Done |
-| 2 | Instant phone push (UnifiedPush endpoint per phone) | Approval requests reach the phone in seconds, not up to 15 minutes, without a Google account | Small (hub), medium (app) | Hub done; app next |
+| 2 | Instant phone push (UnifiedPush endpoint per phone) | Approval requests reach the phone in seconds, not up to 15 minutes, without a Google account | Small (hub), medium (app) | Done (app 0.2.0, with ntfy or another UnifiedPush app) |
 | 3 | Certificate signer in its own process | A bug in the web-facing hub can no longer read the CA private key or mint worker certificates | Medium | Done (opt-in: `relay signer`) |
 | 4 | Owner token in the macOS Keychain | Other programs running as you can't read the token from a file | Small | Done (opt-in: `relay owner-token to-keychain`) |
 | 5 | Provider credential broker | The agent gets a short-lived proxy token, never the real API key | Medium (Rust worker) | Done for Claude subscription tokens (opt-in `credential.broker`); not possible for Codex's ChatGPT sign-in |
