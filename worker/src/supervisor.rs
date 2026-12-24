@@ -658,11 +658,26 @@ impl Worker {
             (Some(_), Some(f)) => Some(f.url()),
             (Some(_), None) => Some(self.config.hub_url.clone()),
         };
+        // Sign-in broker: the agent gets a per-job placeholder and the proxy adds the real sign-in.
+        let broker = match &credential {
+            Some((_, secret)) if adapters::claude::uses_broker(&adapter) => Some(crate::sandbox::Broker {
+                host: adapters::claude::BROKER_HOST.into(),
+                upstream: crate::sandbox::Destination::parse(adapters::claude::BROKER_UPSTREAM).expect("static destination"),
+                placeholder: format!("Bearer relay-placeholder-{}", util::random_hex(16)),
+                secret: format!("Bearer {secret}"),
+                trust: None,
+            }),
+            _ => None,
+        };
+        let agent_credential = match (&credential, &broker) {
+            (Some((name, _)), Some(b)) => Some((name.clone(), b.placeholder["Bearer ".len()..].to_string())),
+            _ => credential.clone(),
+        };
         let prompt = render_prompt(&task, &shared_context(&claim.plan));
         let ctx = adapters::InvocationContext {
             prompt: &prompt,
             max_cost_usd: task.limits.max_cost_usd,
-            credential: credential.clone(),
+            credential: agent_credential,
             memory_hub,
             effort: claim.valid_effort(),
             model: claim.valid_model(),
@@ -691,7 +706,7 @@ impl Worker {
         };
         report.job_dir = root.clone();
 
-        self.run_prepared(&claim, &task, &adapter, inv, credential, &root, base, uid, gid, started, &mut events, report);
+        self.run_prepared(&claim, &task, &adapter, inv, credential, broker, &root, base, uid, gid, started, &mut events, report);
         drop(forwarder);
 
         if !self.config.keep_jobs {
@@ -707,6 +722,7 @@ impl Worker {
         adapter: &AdapterConfig,
         inv: adapters::Invocation,
         credential: Option<(String, String)>,
+        broker: Option<crate::sandbox::Broker>,
         root: &Path,
         base: Option<String>,
         uid: Option<u32>,
@@ -740,6 +756,7 @@ impl Worker {
             host_uid: uid,
             host_gid: gid,
             init_exe: None,
+            broker,
         };
         let login = credential.filter(|(name, _)| name == adapters::codex::LOGIN_ENV).map(|(_, text)| text);
 
@@ -1202,6 +1219,7 @@ impl Worker {
             host_uid: uid,
             host_gid: gid,
             init_exe: None,
+            broker: None,
         }
     }
 

@@ -42,6 +42,7 @@ fn spec(f: &Fixture, argv: &[&str], egress: Egress) -> SandboxSpec {
         host_uid: None,
         host_gid: None,
         init_exe: Some(PathBuf::from(env!("CARGO_BIN_EXE_relay-worker"))),
+        broker: None,
     }
 }
 

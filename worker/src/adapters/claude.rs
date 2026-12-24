@@ -7,6 +7,15 @@ use serde_json::Value;
 pub const ALLOWED_TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash(python3 -m pytest *)";
 /// Credential variable for a Claude subscription token from `claude setup-token`.
 pub const OAUTH_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// The plain-HTTP name the egress proxy serves as the sign-in broker (sandbox::Broker).
+pub const BROKER_HOST: &str = "anthropic.broker.relay";
+/// Where the broker sends Claude Code's requests, always over TLS.
+pub const BROKER_UPSTREAM: &str = "api.anthropic.com:443";
+
+/// The credential stays host-side and the agent gets a placeholder (config `credential.broker`).
+pub fn uses_broker(cfg: &AdapterConfig) -> bool {
+    uses_oauth(cfg) && cfg.credential.as_ref().is_some_and(|c| c.broker)
+}
 
 /// True when the adapter signs in with a subscription token rather than an API key.
 pub fn uses_oauth(cfg: &AdapterConfig) -> bool {
@@ -62,7 +71,10 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
             // Claude Code otherwise writes to /tmp/claude-<uid>, which on macOS is the host's
             // shared /tmp (outside the sandbox's writable paths). /tmp maps to the job's own tmp.
             ("CLAUDE_CODE_TMPDIR".into(), "/tmp".into()),
-        ],
+        ]
+        .into_iter()
+        .chain(uses_broker(cfg).then(|| ("ANTHROPIC_BASE_URL".into(), format!("http://{BROKER_HOST}"))))
+        .collect(),
         ro_binds: vec![(binary.clone(), binary)],
         destinations: cfg.destinations(),
         report_file: None,
@@ -324,9 +336,24 @@ mod tests {
     }
 
     #[test]
+    fn with_the_broker_claude_code_talks_plain_http_to_the_proxy_and_holds_only_the_placeholder() {
+        let mut cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
+        cfg.credential = Some(crate::config::Credential { env: OAUTH_ENV.into(), file: "/etc/relay/claude.token".into(), broker: true });
+        assert!(uses_broker(&cfg));
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((OAUTH_ENV.into(), "relay-placeholder-ab".into())),
+                                      memory_hub: None, effort: None, model: None, outer_seatbelt: false };
+        let inv = crate::adapters::invocation(&cfg, &ctx);
+        assert!(inv.env.contains(&("ANTHROPIC_BASE_URL".into(), "http://anthropic.broker.relay".into())));
+        assert!(inv.env.contains(&(OAUTH_ENV.into(), "relay-placeholder-ab".into())));
+        cfg.credential.as_mut().unwrap().broker = false;
+        let inv = crate::adapters::invocation(&cfg, &ctx);
+        assert!(!inv.env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
+    }
+
+    #[test]
     fn a_subscription_token_runs_without_bare_and_without_local_settings() {
         let mut cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
-        cfg.credential = Some(crate::config::Credential { env: OAUTH_ENV.into(), file: "/etc/relay/claude.token".into() });
+        cfg.credential = Some(crate::config::Credential { env: OAUTH_ENV.into(), file: "/etc/relay/claude.token".into(), broker: false });
         let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((OAUTH_ENV.into(), "t".into())), memory_hub: None, effort: None, model: None, outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert!(!inv.argv.iter().any(|a| a == "--bare"));

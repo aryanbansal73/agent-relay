@@ -594,6 +594,7 @@ print(json.dumps({{"search": post(hub, "/v1/memory/search"), "claim": post(hub, 
         host_uid: ids,
         host_gid: ids,
         init_exe: Some(init_exe()),
+        broker: None,
     };
     let mut running = crate::sandbox::spawn(&spec).expect("spawn sandbox");
     let mut stdout = running.stdout().unwrap();
