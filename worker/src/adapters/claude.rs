@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn argv_matches_the_protocol() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some(("ANTHROPIC_API_KEY".into(), "sk-x".into())), memory_hub: None, effort: None, model: None };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some(("ANTHROPIC_API_KEY".into(), "sk-x".into())), memory_hub: None, effort: None, model: None, outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(
             inv.argv,
@@ -306,7 +306,7 @@ mod tests {
     fn a_subscription_token_runs_without_bare_and_without_local_settings() {
         let mut cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
         cfg.credential = Some(crate::config::Credential { env: OAUTH_ENV.into(), file: "/etc/relay/claude.token".into() });
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((OAUTH_ENV.into(), "t".into())), memory_hub: None, effort: None, model: None };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((OAUTH_ENV.into(), "t".into())), memory_hub: None, effort: None, model: None, outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert!(!inv.argv.iter().any(|a| a == "--bare"));
         assert_eq!(&inv.argv[1..9], ["--safe-mode", "--strict-mcp-config", "--setting-sources", "", "--tools",
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn effort_and_model_from_the_lease_become_flags() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[0].clone();
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: Some("high"), model: Some("claude-sonnet-5-5") };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: Some("high"), model: Some("claude-sonnet-5-5"), outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(&inv.argv[inv.argv.len() - 4..], ["--effort", "high", "--model", "claude-sonnet-5-5"]);
     }

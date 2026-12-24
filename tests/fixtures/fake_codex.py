@@ -29,10 +29,13 @@ import urllib.request
 WORK = os.getcwd()
 
 VERSION = "0.80.0"
-EXPECTED = ["exec", "--json", "--sandbox", "workspace-write", "--ephemeral", "--skip-git-repo-check", "-o", None, None]
+# Inside the macOS worker sandbox Codex cannot start its own, so the worker turns it off there only.
+SANDBOX_MODE = "danger-full-access" if sys.platform == "darwin" else "workspace-write"
+EXPECTED = ["exec", "--json", "--sandbox", SANDBOX_MODE, "--ephemeral", "--skip-git-repo-check", "-o", None, None]
 
 LOGIN_FLAGS = ["-c", "analytics.enabled=false", "-c", 'otel.metrics_exporter="none"', "-c", "check_for_update_on_startup=false",
-               "-c", 'cli_auth_credentials_store="file"', "--disable", "apps"]
+               "-c", 'cli_auth_credentials_store="file"', "--disable", "apps",
+               "--disable", "plugins"]
 
 
 def emit(record):

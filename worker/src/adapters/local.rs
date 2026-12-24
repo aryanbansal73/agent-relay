@@ -46,7 +46,7 @@ mod tests {
     #[test]
     fn local_runs_the_init_binary_and_only_reaches_its_endpoint() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[2].clone();
-        let ctx = InvocationContext { prompt: "", max_cost_usd: 0.0, credential: None, memory_hub: None, effort: None, model: None };
+        let ctx = InvocationContext { prompt: "", max_cost_usd: 0.0, credential: None, memory_hub: None, effort: None, model: None, outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(inv.argv, [INIT_INSIDE, "local-agent"]);
         assert_eq!(inv.destinations.len(), 1);

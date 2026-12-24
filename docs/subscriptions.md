@@ -27,6 +27,10 @@ Tasks in autonomous mode under a [standing policy](operator-protocol.md) move to
 
 After a suspension, work does not move to a second account with the same provider. Anthropic's [usage policy](https://www.anthropic.com/legal/aup) rules out using another account to get around a ban. Another provider's accounts keep working.
 
+## Codex on macOS
+
+Codex wraps each command in its own sandbox, which macOS refuses to start inside the worker's Seatbelt sandbox. Inside Seatbelt the worker therefore runs Codex with `--sandbox danger-full-access` and `--disable plugins` (plugins sync from github.com, which the proxy refuses). Checked with Codex 0.180.0 and a fake model: commands could read the job's files, edit the checkout and run its tests, but could not read `~/.ssh` or list your home folder, write outside the job's folders, or reach a host off the allowlist, directly or through the proxy. They could read the job's copy of the sign-in, and could reach `chatgpt.com` and `auth.openai.com`. On Linux and without a working sandbox Codex keeps `workspace-write`.
+
 ## What the hub cannot know
 
 - How much of a plan is left. Providers tell the CLI only when a limit is reached, so balancing uses the hub's own counts. Your own use outside Relay is not counted.

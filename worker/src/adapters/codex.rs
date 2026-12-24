@@ -40,6 +40,14 @@ pub fn renewed(before: &str, after: &str) -> Option<String> {
     (same_account && old.get("tokens") != new.get("tokens")).then_some(after)
 }
 
+/// Codex wraps each command it runs in its own sandbox. macOS cannot start one inside the worker's
+/// Seatbelt sandbox, so there every command would fail; inside Seatbelt, Codex's own layer is off
+/// and the worker's sandbox alone confines the job (docs/subscriptions.md). Anywhere else Codex
+/// keeps its own sandbox.
+pub fn sandbox_mode(ctx: &InvocationContext) -> &'static str {
+    if ctx.outer_seatbelt { "danger-full-access" } else { "workspace-write" }
+}
+
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     let binary = cfg.binary.clone().unwrap_or_default();
     let mut argv = vec![
@@ -47,7 +55,7 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
         "exec".into(),
         "--json".into(),
         "--sandbox".into(),
-        "workspace-write".into(),
+        sandbox_mode(ctx).into(),
         "--ephemeral".into(),
         "--skip-git-repo-check".into(),
         "-o".into(),
@@ -60,7 +68,8 @@ pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
                         "cli_auth_credentials_store=\"file\""] {
             argv.extend(["-c".into(), setting.into()]);
         }
-        argv.extend(["--disable".into(), "apps".into()]);
+        // Plugins sync from github.com and chatgpt.com at start; a refused host fails the job.
+        argv.extend(["--disable".into(), "apps".into(), "--disable".into(), "plugins".into()]);
     }
     if let Some(effort) = ctx.effort {
         // Codex has no `max`; its highest documented level is `xhigh`.
@@ -227,7 +236,7 @@ mod tests {
     #[test]
     fn argv_matches_the_protocol() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[1].clone();
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: None, model: None };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: None, model: None, outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(
             inv.argv,
@@ -235,6 +244,19 @@ mod tests {
              "--skip-git-repo-check", "-o", LAST_MESSAGE, "# Task"]
         );
         assert!(inv.env.contains(&("CODEX_HOME".into(), "/home/agent/.codex".into())));
+    }
+
+    #[test]
+    fn only_inside_seatbelt_does_codex_drop_its_own_sandbox() {
+        let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[1].clone();
+        let mode = |outer_seatbelt| {
+            let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: None, model: None, outer_seatbelt };
+            let argv = crate::adapters::invocation(&cfg, &ctx).argv;
+            let i = argv.iter().position(|a| a == "--sandbox").unwrap();
+            argv[i + 1].clone()
+        };
+        assert_eq!(mode(true), "danger-full-access");
+        assert_eq!(mode(false), "workspace-write", "no outer Seatbelt (Linux, or no working sandbox): Codex keeps its own");
     }
 
     fn auth(account: &str, refresh: &str) -> String {
@@ -246,7 +268,7 @@ mod tests {
     fn a_chatgpt_login_becomes_a_file_and_never_an_environment_variable() {
         let mut cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[1].clone();
         cfg.credential.as_mut().unwrap().env = LOGIN_ENV.into();
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((LOGIN_ENV.into(), auth("acc", "r1"))), memory_hub: None, effort: None, model: None };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: Some((LOGIN_ENV.into(), auth("acc", "r1"))), memory_hub: None, effort: None, model: None, outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(inv.home_files, [(PathBuf::from(AUTH_FILE), auth("acc", "r1"))]);
         assert!(!inv.env.iter().any(|(k, v)| k == LOGIN_ENV || v.contains("secret")));
@@ -269,7 +291,7 @@ mod tests {
     #[test]
     fn effort_maps_to_reasoning_effort_and_max_becomes_xhigh() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[1].clone();
-        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: Some("max"), model: Some("gpt-test") };
+        let ctx = InvocationContext { prompt: "# Task", max_cost_usd: 3.0, credential: None, memory_hub: None, effort: Some("max"), model: Some("gpt-test"), outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(&inv.argv[9..], ["-c", "model_reasoning_effort=\"xhigh\"", "-m", "gpt-test", "# Task"]);
     }

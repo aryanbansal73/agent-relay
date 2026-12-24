@@ -31,7 +31,7 @@ mod tests {
     #[test]
     fn mock_has_no_egress_unless_memory_is_needed() {
         let cfg = crate::config::Config::parse(crate::config::tests::DOC_EXAMPLE).unwrap().adapters[3].clone();
-        let mut ctx = InvocationContext { prompt: "", max_cost_usd: 0.0, credential: None, memory_hub: None, effort: None, model: None };
+        let mut ctx = InvocationContext { prompt: "", max_cost_usd: 0.0, credential: None, memory_hub: None, effort: None, model: None, outer_seatbelt: false };
         let inv = crate::adapters::invocation(&cfg, &ctx);
         assert_eq!(inv.argv, ["python3", "-I", "/opt/relay/relay/mock_agent.py"]);
         assert!(inv.destinations.is_empty());

@@ -666,6 +666,8 @@ impl Worker {
             memory_hub,
             effort: claim.valid_effort(),
             model: claim.valid_model(),
+            // True only when the Seatbelt probe succeeded; Codex then relies on it (adapters::codex).
+            outer_seatbelt: cfg!(target_os = "macos") && self.sandbox.is_ok(),
         };
         let inv = adapters::invocation(&adapter, &ctx);
         let (uid, gid) = match self.mapped_ids() {

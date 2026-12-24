@@ -137,6 +137,8 @@ CODEX_HOME=~/.config/relay/codex codex -c cli_auth_credentials_store='"file"' lo
 "credential": {"env": "CODEX_AUTH_JSON", "file": "/home/you/.config/relay/codex/auth.json"}
 ```
 
+**On macOS, Codex runs without its own sandbox.** Codex normally wraps each command it runs in a macOS sandbox of its own, and macOS cannot start one inside the worker's. So when the worker's Seatbelt sandbox is active, it starts Codex with `--sandbox danger-full-access`; on Linux, or anywhere the worker has no sandbox, Codex keeps `workspace-write`. The worker's sandbox still keeps Codex's commands out of your home folder (`~/.ssh`, keys, Desktop), lets them write only in the job's folders, and lets them reach only the allowlisted hosts through the proxy. What is lost is Codex's own per-command layer: a command can reach the plan's two OpenAI hosts and can change the job's copy of the sign-in, which the worker only keeps if it is for the same account. See [subscriptions](subscriptions.md#codex-on-macos).
+
 Sign in again on every machine: OpenAI says not to [share one `auth.json`](https://learn.chatgpt.com/docs/auth/ci-cd-auth) between machines or jobs, so the worker needs `"slots": 1` with it. OpenAI recommends API keys for most automation, and this sign-in for trusted private use only.
 
 **Codex and budgets:** the hub only gives a task with a dollar budget to an agent that can enforce a hard cap. Claude Code can (`--max-budget-usd`); the Codex CLI cannot, so in this version Codex takes tasks only on a ChatGPT plan, either as above or through the [macOS subscription route](macos.md). If you want Codex on paid API tasks with a soft cap, that is a policy change to make deliberately.
