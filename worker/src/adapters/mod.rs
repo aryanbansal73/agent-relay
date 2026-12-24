@@ -215,6 +215,8 @@ pub struct InvocationContext<'a> {
     /// Validated effort level and model from the lease (see `Claim::valid_effort`).
     pub effort: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// The job runs inside the macOS Seatbelt sandbox, where an agent cannot start a sandbox of its own.
+    pub outer_seatbelt: bool,
 }
 
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
