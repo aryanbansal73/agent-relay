@@ -240,3 +240,22 @@ fn the_job_dies_with_its_supervisor() {
     }
     assert_eq!(count(), 0, "the job outlived its killed supervisor");
 }
+
+#[test]
+fn a_package_in_a_read_only_bind_imports_but_its_siblings_stay_closed() {
+    // Python lists a sys.path entry before importing from it, so the bind's parent must be listable;
+    // the parent's other files must still not be readable.
+    let f = fixture();
+    let checkout = f.root.join("outside/checkout");
+    std::fs::create_dir_all(checkout.join("pkg")).unwrap();
+    std::fs::write(checkout.join("pkg/__init__.py"), "VALUE = 'imported'\n").unwrap();
+    std::fs::write(checkout.join("secret.txt"), "SIBLING SECRET").unwrap();
+    let script = format!(
+        "import sys; sys.path.insert(0, {:?}); import pkg; print(pkg.VALUE)\ntry:\n    open({:?}).read(); print('read')\nexcept OSError: print('denied')",
+        checkout.to_str().unwrap(), checkout.join("secret.txt").to_str().unwrap());
+    let mut s = spec(&f, &["/usr/bin/python3", "-I", "-c", &script], Egress::None);
+    s.ro_binds = vec![(checkout.join("pkg"), PathBuf::from("/opt/relay/pkg"))];
+    let (code, out, err, _) = run(&s);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["imported", "denied"], "{err}");
+}
