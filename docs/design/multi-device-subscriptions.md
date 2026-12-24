@@ -1,6 +1,6 @@
 # Design: many devices on plan sign-ins (OAuth), not API keys
 
-Status: describes what is built on branch `two-device-subscriptions` (25 Dec 2026). This file is plain Markdown so it reads offline, in any editor, GitHub or Obsidian. The full architecture (diagrams, every component) is in [agent-relay-architecture.html](agent-relay-architecture.html), which also opens offline in a browser.
+The main document for devices on plan sign-ins is [docs/oauth-devices.md](../oauth-devices.md). This one is the longer design note behind it: the comparison with other projects, the evidence and the failure modes, as of 25 Dec 2026. This file is plain Markdown so it reads offline, in any editor, GitHub or Obsidian. The full architecture (diagrams, every component) is in [agent-relay-architecture.html](agent-relay-architecture.html), which also opens offline in a browser.
 
 ## The answer first
 

@@ -76,7 +76,7 @@ A fourth kind turns subscriptions into a shared API that rotates between account
 
 ### Limits to know about
 
-- **The agent can read its own device's sign-in.** Claude's token is in the run's environment and Codex's file is in its home folder. The sandbox only lets it reach the provider, which limits what a hostile repository could do with it. Keeping sign-ins out of the sandbox is being looked into separately.
+- **The agent can read its own device's sign-in.** Claude's token is in the run's environment and Codex's file is in its home folder. The sandbox only lets it reach the provider, which limits what a hostile repository could do with it. For Claude, the opt-in sign-in broker (`"broker": true`, see [setup](setup.md#use-your-claude-subscription)) keeps the token out of the sandbox; Codex has no such option. The longer design note, with how other projects on GitHub do this, is [design/multi-device-subscriptions.md](design/multi-device-subscriptions.md).
 - **These plans are meant for you, personally.** Anthropic describes OAuth as for "ordinary use of Claude Code" and the limits as assuming "ordinary, individual usage". Your own tasks on your own devices with the official CLI fit that better than anything else here, but the provider decides, and can act without notice. OpenAI recommends API keys for automation.
 - **We don't know how many sign-ins per plan a provider accepts.** Neither publishes a number that we found.
 
