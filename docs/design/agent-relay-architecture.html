@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Relay architecture</title>
+<meta name="claude:search" content="An architecture design document for Agent Relay, a self-hosted hub that hands coding tasks to sandboxed workers running Claude Code and Codex on signed-in subscriptions. It explains the components, the task lifecycle, routing and load balancing, the macOS and Linux sandboxes, security boundaries and storage, with inline diagrams. Similar to a system design doc or technical spec.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0e0e0e);--ink:light-dark(#111,#eee);--mute:light-dark(#5b5b5b,#a4a4a4);--rule:light-dark(#d9d9d9,#333);--red:light-dark(#e4002b,#ff4d6a);--panel:light-dark(#f3f3f3,#181818)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Archivo,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font:800 clamp(34px,5.4vw,54px)/1.05 Archivo;font-stretch:112%;margin:0 0 14px}
+h2{font:800 clamp(24px,3vw,32px)/1.1 Archivo;font-stretch:112%;margin:0 0 14px;padding-top:14px;border-top:4px solid var(--ink)}
+h3{font:700 18px/1.3 Archivo;margin:26px 0 6px}
+p,li{max-width:72ch}
+a{color:var(--red)}
+.lede{font-size:19px;max-width:64ch}
+.meta{color:var(--mute);font-size:14px;margin-top:8px}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:clamp(20px,4vw,48px);align-items:start}
+@media(max-width:860px){.top{grid-template-columns:minmax(0,1fr)}}
+figure{margin:0}
+svg{max-width:100%;height:auto;display:block}
+figcaption{color:var(--mute);font-size:14px;margin-top:8px}
+.scroll{overflow-x:auto;display:flex;gap:18px;padding-block:12px;border-block:1px solid var(--rule);font-size:15px;white-space:nowrap}
+.scroll a{flex:none;color:var(--ink);text-decoration:none}.scroll a:hover{color:var(--red)}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0;border-top:1px solid var(--rule)}
+.figs div{padding:14px 14px 14px 0;border-bottom:1px solid var(--rule)}
+.figs b{display:block;font:800 34px/1 Archivo;font-stretch:112%}
+.figs span{color:var(--mute);font-size:14px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:8px 10px 8px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:700}
+code{font:14px ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere;background:var(--panel);padding:1px 4px}
+pre{overflow-x:auto;background:var(--panel);padding:12px 14px;font:13.5px/1.5 ui-monospace,Menlo,monospace}
+.steps{list-style:none;padding:0;margin:0;counter-reset:s}
+.steps li{display:grid;grid-template-columns:44px minmax(0,1fr);gap:10px;padding:10px 0;border-bottom:1px solid var(--rule);counter-increment:s;max-width:none}
+.steps li::before{content:counter(s);font:800 26px/1 Archivo;color:var(--red)}
+.tag{display:inline-block;font-size:13px;padding:1px 8px;border:1px solid var(--rule);margin-left:6px;color:var(--mute)}
+.ok{color:light-dark(#0b7a3e,#4fd08a)}.no{color:var(--red)}
+.bars div{display:grid;grid-template-columns:minmax(0,9em) minmax(0,1fr) 4em;gap:10px;align-items:center;font-size:14px;padding:3px 0}
+.bars i{display:block;height:14px;background:var(--ink)}
+.bars i.r{background:var(--red)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;font-weight:700}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band"><div class="wrap top">
+<div>
+<h1>Agent Relay: one hub, many subscriptions, every job in a sandbox</h1>
+<p class="lede">Agent Relay is a self-hosted task router for coding agents. One <b>hub</b> takes your tasks, picks a machine and a signed-in plan, and waits for your approval. A <b>worker</b> on that machine runs Claude Code or Codex inside an OS sandbox and sends back a patch or report. Credentials never leave the machine they are on: the hub only ever sees account names, health and token counts.</p>
+<p class="meta">Describes <code>aryanbansal73/agent-relay</code> main at 4d1a4cc (25 Dec 2026), plus branch <code>claude-token-count</code>. Live setup: one Mac running the hub and one worker, with a Claude plan and a ChatGPT plan.</p>
+</div>
+<figure>
+<svg viewBox="0 0 640 420" role="img" aria-label="The owner talks to the hub; the hub hands leases to workers; each worker runs agents inside a sandbox whose only exit is an allowlisting proxy to the provider.">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.6" font-family="Archivo,sans-serif" font-size="13">
+<rect x="10" y="20" width="150" height="70"/>
+<text x="85" y="50" text-anchor="middle" stroke="none" fill="currentColor" font-weight="700">Owner</text>
+<text x="85" y="70" text-anchor="middle" stroke="none" fill="currentColor">dashboard · CLI · phone</text>
+<rect x="230" y="10" width="200" height="140" stroke-width="3"/>
+<text x="330" y="36" text-anchor="middle" stroke="none" fill="currentColor" font-weight="800" font-size="16">Hub</text>
+<text x="330" y="58" text-anchor="middle" stroke="none" fill="currentColor">FastAPI · 127.0.0.1:8765</text>
+<text x="330" y="80" text-anchor="middle" stroke="none" fill="currentColor">plan · approve · route</text>
+<text x="330" y="100" text-anchor="middle" stroke="none" fill="currentColor">leases · budgets · audit</text>
+<text x="330" y="124" text-anchor="middle" stroke="none" fill="currentColor">6 SQLite files</text>
+<line x1="160" y1="55" x2="228" y2="55" marker-end="url(#ar)"/>
+<text x="194" y="46" text-anchor="middle" stroke="none" fill="currentColor" font-size="11">tasks, approve</text>
+<rect x="470" y="20" width="160" height="70" stroke-dasharray="5 4"/>
+<text x="550" y="50" text-anchor="middle" stroke="none" fill="currentColor" font-weight="700">Notifier</text>
+<text x="550" y="70" text-anchor="middle" stroke="none" fill="currentColor">ntfy · Telegram · Slack</text>
+<line x1="430" y1="55" x2="468" y2="55" marker-end="url(#ar)"/>
+<rect x="20" y="210" width="600" height="200" stroke-width="2"/>
+<text x="36" y="232" stroke="none" fill="currentColor" font-weight="800" font-size="15">Worker "mac" (Rust relay-worker)</text>
+<text x="36" y="252" stroke="none" fill="currentColor" font-size="12">heartbeat 30 s · claim · renew lease 60 s · upload artifacts</text>
+<line x1="300" y1="208" x2="300" y2="152" marker-end="url(#ar)"/>
+<line x1="360" y1="152" x2="360" y2="208" marker-end="url(#ar)"/>
+<text x="292" y="186" text-anchor="end" stroke="none" fill="currentColor" font-size="11">heartbeat, events</text>
+<text x="368" y="186" stroke="none" fill="currentColor" font-size="11">lease (task + plan)</text>
+<rect x="40" y="268" width="390" height="126" stroke="var(--red)" stroke-width="2.2"/>
+<text x="52" y="288" stroke="none" fill="var(--red)" font-weight="700">Sandbox (Seatbelt on macOS, namespaces on Linux)</text>
+<rect x="56" y="300" width="160" height="78"/>
+<text x="136" y="326" text-anchor="middle" stroke="none" fill="currentColor" font-weight="700">Claude Code</text>
+<text x="136" y="346" text-anchor="middle" stroke="none" fill="currentColor" font-size="12">Claude plan</text>
+<text x="136" y="364" text-anchor="middle" stroke="none" fill="currentColor" font-size="12">token in env</text>
+<rect x="250" y="300" width="160" height="78"/>
+<text x="330" y="326" text-anchor="middle" stroke="none" fill="currentColor" font-weight="700">Codex</text>
+<text x="330" y="346" text-anchor="middle" stroke="none" fill="currentColor" font-size="12">ChatGPT plan</text>
+<text x="330" y="364" text-anchor="middle" stroke="none" fill="currentColor" font-size="12">auth.json in job home</text>
+<rect x="460" y="300" width="140" height="78"/>
+<text x="530" y="326" text-anchor="middle" stroke="none" fill="currentColor" font-weight="700">Egress proxy</text>
+<text x="530" y="346" text-anchor="middle" stroke="none" fill="currentColor" font-size="12">allowlist only</text>
+<text x="530" y="364" text-anchor="middle" stroke="none" fill="currentColor" font-size="12">denial fails job</text>
+<line x1="430" y1="339" x2="458" y2="339" marker-end="url(#ar)"/>
+<line x1="530" y1="298" x2="530" y2="264" marker-end="url(#ar)"/>
+<text x="540" y="282" stroke="none" fill="currentColor" font-size="11">api.anthropic.com, chatgpt.com …</text>
+</g>
+</svg>
+<figcaption>The whole system. The red box is the trust boundary: an agent can touch only its job's folders and can only reach the network through the proxy. The dashed notifier is built but switched off on the live hub.</figcaption>
+</figure>
+</div></header>
+
+<nav class="band" style="padding-block:0"><div class="wrap scroll">
+<a href="#numbers">In numbers</a><a href="#parts">Components</a><a href="#lifecycle">Task lifecycle</a><a href="#routing">Routing and balancing</a><a href="#worker">Worker internals</a><a href="#sandbox">Sandbox</a><a href="#agents">Agent adapters</a><a href="#security">Security model</a><a href="#storage">Storage</a><a href="#live">Live deployment</a><a href="#beyond">Beyond one machine</a><a href="#remaining">What's left</a>
+</div></nav>
+
+<section class="band" id="numbers"><div class="wrap">
+<h2>In numbers</h2>
+<div class="figs">
+<div><b>9,320</b><span>lines of Python in the hub (44 modules)</span></div>
+<div><b>12,103</b><span>lines of Rust in the worker</span></div>
+<div><b>439</b><span>Python tests pass (1 skipped)</span></div>
+<div><b>121</b><span>Rust tests pass</span></div>
+<div><b>2</b><span>subscriptions live: Claude and ChatGPT</span></div>
+<div><b>3</b><span>tasks at most at once per subscription</span></div>
+</div>
+</div></section>
+
+<section class="band" id="parts"><div class="wrap">
+<h2>Components: a Python hub that decides, a Rust worker that enforces</h2>
+<p>The split is deliberate. Everything that is policy (who may do what, which machine, which plan, how much money) lives in the hub, where it is deterministic and easy to test. Everything that touches untrusted code (starting agents, confining them, cutting the network) lives in a small Rust supervisor that trusts nothing the hub or the agent says beyond its own config. The hub never runs agent code; the worker never decides policy.</p>
+<div class="cols">
+<div>
+<h3>Hub, <code>relay/</code> (Python, FastAPI, SQLite)</h3>
+<table class="stack"><thead><tr><th>Area</th><th>Modules</th><th>What it does</th></tr></thead><tbody>
+<tr><td>Queue</td><td><code>store</code>, <code>reconcile</code>, <code>control</code></td><td>Transactional SQLite queue: tasks, leases (60 s, renewed), events with sequence numbers, lease expiry, uncertain-task reconciliation, global pause and per-task stop.</td></tr>
+<tr><td>Deciding</td><td><code>routing</code>, <code>effort</code>, <code>profiles</code>, <code>accounts</code></td><td>Side-effect-free routing over live heartbeats; a classifier for kind and difficulty; owner preferences per kind; subscription accounts as one shared resource.</td></tr>
+<tr><td>Consent</td><td><code>approvals</code>, <code>policies</code>, <code>modes</code>, <code>budgets</code></td><td>Approval requests bound to a plan digest; standing policies for autonomous mode; manual assignment; per-task and per-project spend caps.</td></tr>
+<tr><td>People</td><td><code>team</code>, <code>access</code>, <code>sessions</code>, <code>passkeys</code>, <code>phones</code></td><td>Members and roles, default-deny route access, dashboard login codes, WebAuthn passkeys, QR-paired phones.</td></tr>
+<tr><td>Machines</td><td><code>devices</code>, <code>ca</code>, <code>signer</code>, <code>gateway</code></td><td>Pairing codes, a hub CA issuing device certificates, an optional out-of-process signer, a TLS 1.3 mutual-auth listener for remote workers.</td></tr>
+<tr><td>Work shapes</td><td><code>pipelines</code>, <code>triggers</code>, <code>steering</code></td><td>Step graphs expanded to child tasks; GitHub webhook and cron triggers (always wait for approval); short owner messages to a running job.</td></tr>
+<tr><td>Knowledge</td><td><code>memory</code>, <code>memory_api</code>, <code>mcp_server</code>, <code>traces</code></td><td>Project-scoped handoffs and documents with full-text search, exposed to agents as lease-scoped MCP tools; W3C trace spans per task.</td></tr>
+<tr><td>Surfaces</td><td><code>api</code>, <code>dashboard_api</code>, <code>operator_api</code>, <code>team_api</code>, <code>device_api</code>, <code>routing_api</code>, <code>live</code>, <code>push</code></td><td>The HTTP routes, a no-build static dashboard, server-sent events, UnifiedPush to phones.</td></tr>
+<tr><td>Running it</td><td><code>__main__</code>, <code>service</code>, <code>operator_cli</code></td><td>CLI (<code>serve</code>, <code>submit</code>, <code>approve</code>, <code>dashboard</code>, <code>doctor</code> …) and the launchd/systemd service writer.</td></tr>
+</tbody></table>
+</div>
+<div>
+<h3>Worker, <code>worker/</code> (Rust, one static binary)</h3>
+<table class="stack"><thead><tr><th>Area</th><th>Files</th><th>What it does</th></tr></thead><tbody>
+<tr><td>Loop</td><td><code>supervisor.rs</code>, <code>hub.rs</code>, <code>lease_clock.rs</code></td><td>Heartbeat, claim, local policy re-check, job preparation, renew, result. Keeps its own idea of each lease's expiry.</td></tr>
+<tr><td>Agents</td><td><code>adapters/claude.rs</code>, <code>codex.rs</code>, <code>local.rs</code>, <code>mock.rs</code></td><td>Per agent: the exact argv, environment, egress list and an output parser that turns its JSON stream into progress, usage and result.</td></tr>
+<tr><td>Confinement</td><td><code>sandbox/macos.rs</code>, <code>linux.rs</code>, <code>proxy.rs</code>, <code>init.rs</code>, <code>spawn.rs</code></td><td>Seatbelt profile or Linux namespaces, an allowlisting CONNECT proxy, a PID-1 reaper, rlimits and cgroups.</td></tr>
+<tr><td>Identity</td><td><code>enroll.rs</code>, <code>identity.rs</code>, <code>tls.rs</code>, <code>renew.rs</code>, <code>der.rs</code></td><td>Pairing with a hub, a device key and certificate, mutual TLS, certificate renewal.</td></tr>
+<tr><td>Hygiene</td><td><code>redact.rs</code>, <code>config.rs</code>, <code>memory_forward.rs</code>, <code>steering.rs</code></td><td>Strips every secret from anything sent upstream; validates the config; forwards memory calls for remote workers; delivers steering messages.</td></tr>
+</tbody></table>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="lifecycle"><div class="wrap">
+<h2>Task lifecycle: nothing runs until a specific plan is approved</h2>
+<p>A task is a JSON envelope (<code>schemas/task.schema.json</code>): project, objective, base commit, mode, data classification, allowed agents, allowed actions, required tools and limits. The plan the hub makes for it has a digest; an approval names that digest, so a changed machine, account or permission set needs a new approval.</p>
+<figure style="margin-block:18px 8px">
+<svg viewBox="0 0 1000 150" role="img" aria-label="Task states: queued or awaiting approval, then running, then review, failed, cancelled or uncertain; uncertain can be retried or reconciled.">
+<defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g fill="none" stroke="currentColor" stroke-width="1.6" font-family="Archivo,sans-serif" font-size="13">
+<rect x="0" y="50" width="120" height="44"/><text x="60" y="77" text-anchor="middle" stroke="none" fill="currentColor">submitted</text>
+<rect x="160" y="50" width="160" height="44" stroke="var(--red)" stroke-width="2.4"/><text x="240" y="77" text-anchor="middle" stroke="none" fill="var(--red)" font-weight="700">awaiting_approval</text>
+<rect x="360" y="50" width="110" height="44"/><text x="415" y="77" text-anchor="middle" stroke="none" fill="currentColor">queued</text>
+<rect x="510" y="50" width="110" height="44"/><text x="565" y="77" text-anchor="middle" stroke="none" fill="currentColor">running</text>
+<rect x="680" y="4" width="120" height="36"/><text x="740" y="27" text-anchor="middle" stroke="none" fill="currentColor">review</text>
+<rect x="680" y="54" width="120" height="36"/><text x="740" y="77" text-anchor="middle" stroke="none" fill="currentColor">failed</text>
+<rect x="680" y="104" width="120" height="36"/><text x="740" y="127" text-anchor="middle" stroke="none" fill="currentColor">uncertain</text>
+<rect x="860" y="4" width="130" height="36"/><text x="925" y="27" text-anchor="middle" stroke="none" fill="currentColor">complete</text>
+<line x1="120" y1="72" x2="158" y2="72" marker-end="url(#a2)"/><line x1="320" y1="72" x2="358" y2="72" marker-end="url(#a2)"/><line x1="470" y1="72" x2="508" y2="72" marker-end="url(#a2)"/>
+<line x1="620" y1="66" x2="678" y2="24" marker-end="url(#a2)"/><line x1="620" y1="72" x2="678" y2="72" marker-end="url(#a2)"/><line x1="620" y1="80" x2="678" y2="120" marker-end="url(#a2)"/>
+<line x1="800" y1="22" x2="858" y2="22" marker-end="url(#a2)"/>
+<path d="M680 132 C560 150 450 140 420 96" marker-end="url(#a2)"/><text x="530" y="146" text-anchor="middle" stroke="none" fill="currentColor" font-size="11">safe retry</text>
+<text x="240" y="40" text-anchor="middle" stroke="none" fill="currentColor" font-size="11">you approve this plan digest</text>
+</g></svg>
+<figcaption>States of a task. Autonomous mode under a standing policy skips the red state; everything else stops there. A lease that expires mid-run makes the task uncertain, because the hub can't know what the agent already did.</figcaption>
+</figure>
+<ol class="steps">
+<li><div><b>Submit.</b> <code>POST /v1/tasks</code> with an idempotency key. The hub validates the envelope against the schema, resolves the caller's project access and intersects requested permissions with owner policy.</div></li>
+<li><div><b>Classify.</b> <code>effort.py</code> labels the kind (docs, tests, bugfix, review …) and a difficulty score, and picks a starting effort rung that can climb on retries. Deterministic rules, no model call.</div></li>
+<li><div><b>Plan.</b> <code>routing.py</code> filters live worker and agent pairs, ranks them and writes a plan with a reason string (for example "claude-code on mac is the highest-ranked eligible pair … starting at low effort").</div></li>
+<li><div><b>Approve.</b> The owner approves on the dashboard, the CLI or a paired phone with a passkey. The approval binds to the plan digest. Budgets are reserved in the same transaction.</div></li>
+<li><div><b>Claim.</b> The worker long-polls <code>/v1/leases/claim</code>. The hub re-checks the pair (limits, readiness, free slots) and hands out a 60-second lease with the task, plan, effort, model and, for memory pipelines, a scoped memory token.</div></li>
+<li><div><b>Re-check locally.</b> The worker checks the lease against its own config: known project, allowed agent, its own egress list. A hub can't widen what a worker allows.</div></li>
+<li><div><b>Run.</b> The worker checks out the base commit into a fresh job folder, writes the job file, builds the sandbox and starts the agent. It renews the lease while it runs and streams progress events.</div></li>
+<li><div><b>Report.</b> Patches, test logs and reports are uploaded by digest; a result event names them. Usage (tokens, cost if known) is recorded per attempt. The task lands in review for the owner.</div></li>
+</ol>
+</div></section>
+
+<section class="band" id="routing"><div class="wrap">
+<h2>Routing and balancing: filter hard, then rank by load</h2>
+<div class="cols">
+<div>
+<h3>Hard filters (any failure removes the pair)</h3>
+<ul>
+<li>Heartbeat younger than 30 seconds, and a sandbox that is not <code>none</code>.</li>
+<li>The worker serves the project, has the required tools, and the agent's state is <code>ready</code>.</li>
+<li>Data classification and account scope match; no active rate limit or suspension.</li>
+<li>Budget: the task's <code>max_cost_usd</code> fits the project's remaining budget and the hub's per-task cap.</li>
+<li>The agent is in the task's <code>allowed_adapters</code>.</li>
+</ul>
+<h3>Ranking among what's left</h3>
+<ol>
+<li>The owner's routing profile for this kind of task, if it prefers an agent.</li>
+<li>Fewest open tasks on the subscription (max 3 at once across all its machines).</li>
+<li>Fewest tokens used in the last 5 hours.</li>
+<li>Least busy machine of that subscription, then the task's own agent order, then worker id.</li>
+</ol>
+</div>
+<div>
+<h3>Accounts, not machines</h3>
+<p>Each worker reports, per agent, an <code>account_alias</code> and <code>login: "subscription"</code>. The hub groups every machine with the same owner, agent and alias into one account, because they share one provider limit. Credentials stay on the machine; the hub stores only alias, state and counts.</p>
+<h3>When a plan runs out</h3>
+<table class="stack"><thead><tr><th>Provider says</th><th>Hub does</th></tr></thead><tbody>
+<tr><td>Limit reached</td><td>Holds the account on every machine until the reset, then one task at a time for 24 h.</td></tr>
+<tr><td>Sign-in failed</td><td>Holds that machine's agent until the token is fixed.</td></tr>
+<tr><td>Suspended</td><td>Stops all accounts with that provider, notifies, waits for Resume. Never moves work to another account at the same provider.</td></tr>
+</tbody></table>
+<h3>First real runs (25 Dec 2026)</h3>
+<div class="bars" aria-label="Tokens recorded for the two test tasks">
+<div><span>Claude, out</span><i style="width:1.6%"></i><span>378</span></div>
+<div><span>Codex, in</span><i class="r" style="width:100%"></i><span>23,899</span></div>
+<div><span>Codex, out</span><i class="r" style="width:1%"></i><span>230</span></div>
+</div>
+<p style="font-size:14px;color:var(--mute)">Same read-only review on both plans. Claude's input showed as 4 tokens because its cached input was not counted; branch <code>claude-token-count</code> adds cached input so both plans are compared alike.</p>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="worker"><div class="wrap">
+<h2>Worker internals: one loop, nothing trusted</h2>
+<div class="cols">
+<div>
+<p>The worker is a launchd agent running <code>relay-worker serve --config ~/.relay-worker/worker.json</code>. The config lists the hub URL, a worker id, slots, projects with their local checkout, and agents. Each agent entry names the binary, the versions it was tested with, its egress allowlist and where its credential lives:</p>
+<pre>{"adapter": "codex", "kind": "codex",
+ "account_alias": "aryan-chatgpt-subscription",
+ "binary": "/opt/homebrew/bin/codex",
+ "tested_versions": ["0.180.0"],
+ "egress": ["chatgpt.com:443", "auth.openai.com:443"],
+ "credential": {"env": "CODEX_AUTH_JSON",
+                "file": "~/.relay-worker/codex/auth.json"}}</pre>
+<p>On start, <code>relay-worker probe</code> logic checks the sandbox works, each binary runs and reports a tested version, and each credential file exists with mode 600. That becomes the heartbeat: <code>sandbox: os_native</code>, each agent <code>ready</code> or why not.</p>
+</div>
+<div>
+<h3>One job, step by step</h3>
+<ol>
+<li>Claim a lease; re-check project, agent and egress against local config.</li>
+<li>Make a job folder: a worktree of the checkout at the base commit (<code>/work</code>), a job file (<code>/job</code>), a private home (<code>/home/agent</code>), a private temp.</li>
+<li>Read the credential file into the agent's environment only. For Codex, write it as <code>.codex/auth.json</code> inside the job home.</li>
+<li>Start the egress proxy on a per-job socket with the agent's allowlist.</li>
+<li>Spawn <code>__sandbox-init</code> as the sandbox's first process; it starts the agent and reaps every child.</li>
+<li>Parse the agent's JSON stream into progress, usage and result events; redact every secret before sending.</li>
+<li>On exit, upload artifacts, save a renewed Codex sign-in if it is for the same account, delete the job folder.</li>
+</ol>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="sandbox"><div class="wrap">
+<h2>Sandbox: deny by default, one door to the network</h2>
+<div class="cols">
+<div>
+<h3>macOS: Seatbelt</h3>
+<p><code>sandbox-exec -p</code> with a generated profile that starts from <code>(deny default)</code>. It allows reading the system and the agent's own binary, reading and writing only the job's folders, and binding loopback. Paths the agent sees (<code>/work</code>, <code>/job</code>, <code>/home/agent</code>, <code>/tmp</code>) are rewritten to the real job folders. Since 03a2a7d, each read-only path's parent can be listed (not read), so Python can import packages without seeing their neighbours. Network access is only to a loopback port that forwards to the proxy.</p>
+<h3>Linux: namespaces</h3>
+<p>User, mount, PID and network namespaces: the job sees a minimal root with bind mounts, is PID 1 in its own tree, and has no network interface except a socket to the proxy. Optional cgroup for memory and CPU, rlimits on top.</p>
+<h3>Egress proxy</h3>
+<p>An HTTP CONNECT proxy that the supervisor runs per job. It allows exactly the agent's <code>host:port</code> list. Any refusal is recorded, and the supervisor fails the job as a sandbox violation, so a blocked attempt is never silent.</p>
+</div>
+<div>
+<h3>Proved on this Mac with real Codex 0.180.0</h3>
+<table><thead><tr><th>Inside the sandbox</th><th>Result</th></tr></thead><tbody>
+<tr><td>Read a job file</td><td class="ok">allowed</td></tr>
+<tr><td>Run the project's tests</td><td class="ok">allowed (1 passed)</td></tr>
+<tr><td>Write in the job checkout</td><td class="ok">allowed</td></tr>
+<tr><td>Read or list <code>~/.ssh</code></td><td class="no">denied</td></tr>
+<tr><td>List the home folder</td><td class="no">denied</td></tr>
+<tr><td>Read a file outside the job</td><td class="no">denied</td></tr>
+<tr><td>Write to Desktop or shared /tmp</td><td class="no">denied</td></tr>
+<tr><td>Reach example.com via proxy</td><td class="no">refused (403)</td></tr>
+<tr><td>Reach 1.1.1.1 directly</td><td class="no">no route</td></tr>
+<tr><td>Read the job's Codex sign-in</td><td>allowed (accepted trade)</td></tr>
+</tbody></table>
+<h3>Why Codex runs with its own sandbox off on macOS</h3>
+<p>Codex normally wraps every command in its own Seatbelt sandbox, and macOS refuses to start one inside another. Inside our Seatbelt the worker therefore passes <code>--sandbox danger-full-access</code>, and only when the outer sandbox probe succeeded; on Linux Codex keeps <code>workspace-write</code>. What is lost is Codex's per-command layer: a command can read the job's copy of the sign-in and reach the two OpenAI hosts. Plugins are off (<code>--disable plugins</code>) because they sync from github.com, which the proxy refuses.</p>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="agents"><div class="wrap">
+<h2>Agent adapters: exact argv, nothing loaded from the repo</h2>
+<table class="stack"><thead><tr><th>Agent</th><th>Sign-in</th><th>How it is started</th><th>Reads back</th></tr></thead><tbody>
+<tr><td>Claude Code</td><td><code>claude setup-token</code> → <code>CLAUDE_CODE_OAUTH_TOKEN</code> from <code>~/.relay-worker/claude.token</code></td><td><code>claude -p --output-format stream-json --safe-mode --strict-mcp-config --setting-sources "" --tools Read,Edit,Write,Glob,Grep,Bash --no-session-persistence</code>, plus <code>--effort</code> and <code>--model</code>. With an API key it uses <code>--bare</code> instead.</td><td>stream-json: progress, final result, usage (input incl. cache on the new branch), cost estimate.</td></tr>
+<tr><td>Codex</td><td><code>codex login</code> into <code>~/.relay-worker/codex</code> → <code>CODEX_AUTH_JSON</code></td><td><code>codex exec --json --sandbox &lt;mode&gt; --ephemeral --skip-git-repo-check -o /home/agent/last-message.txt</code>, analytics and update checks off, file credential store, apps and plugins disabled, <code>-c model_reasoning_effort</code> and <code>-m</code>.</td><td>JSON events: items, turn usage summed, last message as the report.</td></tr>
+<tr><td>Local model</td><td>none</td><td><code>relay-worker local-agent</code> inside the sandbox, talking to a local endpoint.</td><td>Its own loop's output.</td></tr>
+<tr><td>Mock</td><td>none</td><td><code>relay/mock_agent.py</code> with the system Python; for tests and demos.</td><td>Deterministic results.</td></tr>
+</tbody></table>
+<p>The point of the flags: a repository can't change the agent's behaviour through its own settings, MCP servers, hooks or plugins, and nothing about the run is kept between jobs.</p>
+</div></section>
+
+<section class="band" id="security"><div class="wrap">
+<h2>Security model: what each party can and cannot do</h2>
+<div class="cols">
+<div>
+<h3>Owner and members</h3>
+<p>The owner token sits in the state folder; the dashboard uses one-time login codes (5 minutes) that become 12-hour sessions. Passkeys (WebAuthn, ES256, user verification required) sign approvals from phones. Members get roles and project access; any route not listed in <code>access.py</code> is owner-only.</p>
+<h3>Hub</h3>
+<p>Never sees provider credentials. Treats every heartbeat's claims of access as untrusted. Approvals are bound to plan digests; budgets are reserved transactionally; triggers always wait for approval. An audit table records decisions.</p>
+</div>
+<div>
+<h3>Workers</h3>
+<p>Locally, a shared worker token over loopback. Remotely, mutual TLS 1.3 with a device certificate from the hub CA, issued after a pairing code and owner approval, renewable and revocable. The CA can run in a separate signer process on a Unix socket so the web process never holds the CA key.</p>
+<h3>Agents</h3>
+<p>Assumed hostile. Can only touch their job's folders and the allowlisted hosts. Every string sent upstream passes through redaction of the credential, worker token and memory token.</p>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="storage"><div class="wrap">
+<h2>Storage: six SQLite files today, Postgres planned</h2>
+<p>One database and transactional claims are enough at this scale; a broker gets added only if contention is measured. Each concern that has its own lifecycle gets its own file next to <code>hub.sqlite</code> in <code>~/Desktop/agent-relay/.relay</code>.</p>
+<table class="stack"><thead><tr><th>File</th><th>Holds</th></tr></thead><tbody>
+<tr><td><code>hub.sqlite</code> (schema v4)</td><td>tasks, leases, events, workers, adapter limits, artifacts, policies, usage, control, steering, pipelines, routing profiles, effort rungs, members, invites, project access, device pool, accounts, account hits and stops, board, comments, notifications, task approvals, shared context, audit.</td></tr>
+<tr><td><code>…dashboard.sqlite</code></td><td>login codes, sessions, passkeys, approval requests and nonces, phone codes, phones.</td></tr>
+<tr><td><code>…devices.sqlite</code></td><td>pairing codes, enrollments, devices, issued certificates.</td></tr>
+<tr><td><code>…memory.sqlite</code></td><td>handoffs and documents with an FTS5 index.</td></tr>
+<tr><td><code>…traces.sqlite</code>, <code>…triggers.sqlite</code></td><td>trace spans; GitHub repos, cron schedules and their contexts.</td></tr>
+</tbody></table>
+<h3>Postgres: planned, not built</h3>
+<p>Postgres is step 6 of the backend roadmap (accepted 23 Dec 2026) and has not been built on any branch. The plan: first put all six files behind one storage layer with numbered migrations, then add a Postgres back end behind the same interface, with memory search moving from FTS5 to Postgres full-text plus pgvector. What it would change: one transaction across tasks, devices and memory; real backups; many workers claiming at the same moment. What it would not change: speed at today's scale, where a task costs seconds of hub time against minutes of agent time. The roadmap deliberately keeps one hub process rather than many microservices, splitting a piece out only for a security or reliability gain (the signer is the one so far).</p>
+<table class="stack"><thead><tr><th>Roadmap step</th><th>State</th></tr></thead><tbody>
+<tr><td>1 Live updates stream (server-sent events)</td><td>Done</td></tr>
+<tr><td>2 Instant phone push (UnifiedPush) and ntfy, Telegram, Slack</td><td>Hub done, off on the live hub; phone app part open</td></tr>
+<tr><td>3 Certificate signer in its own process</td><td>Done, opt-in, not used live</td></tr>
+<tr><td>4 Owner token in the macOS Keychain</td><td>Planned</td></tr>
+<tr><td>5 Credential broker (agent never holds the real sign-in)</td><td>Planned</td></tr>
+<tr><td>6 One storage layer, then Postgres</td><td>Planned</td></tr>
+<tr><td>7 OpenTelemetry export</td><td>Planned</td></tr>
+<tr><td>8 macOS sandbox</td><td>Seatbelt done; VM per job later</td></tr>
+<tr><td>9 Hub as an always-on service</td><td>Done</td></tr>
+</tbody></table>
+</div></section>
+
+<section class="band" id="live"><div class="wrap">
+<h2>Live deployment: everything on one Mac</h2>
+<table class="stack"><thead><tr><th>Piece</th><th>State</th></tr></thead><tbody>
+<tr><td>Hub</td><td>launchd <code>dev.agentrelay.hub</code>: <code>python -m relay --port 8765 --state ~/Desktop/agent-relay/.relay serve</code>. Loopback only. No <code>--signer</code> (CA in process), no worker listener, no notifier flags.</td></tr>
+<tr><td>Worker</td><td>launchd <code>dev.agentrelay.worker</code>: <code>relay-worker serve --config ~/.relay-worker/worker.json</code>, 1 slot, macOS Seatbelt.</td></tr>
+<tr><td>Subscriptions</td><td><code>aryan-claude-subscription</code> (Claude Code 2.1.251) and <code>aryan-chatgpt-subscription</code> (Codex 0.180.0), both ok.</td></tr>
+<tr><td>Code</td><td>Running main 4d1a4cc. Phones paired: none. Notifications: off. Standing policies: none.</td></tr>
+<tr><td>Rollback</td><td>Backups in <code>~/Desktop/agent-relay-state-backup-2026-12-24-subscriptions/</code> (state, config, previous binaries).</td></tr>
+</tbody></table>
+</div></section>
+
+<section class="band" id="beyond"><div class="wrap">
+<h2>Beyond one machine: what a second machine needs</h2>
+<ol class="steps">
+<li><div><b>Reach the hub.</b> Start the hub with <code>--worker-listen</code> on a Tailscale address (or another private network) and <code>--worker-url</code> to advertise it. The owner API stays on loopback.</div></li>
+<li><div><b>Pair.</b> <code>relay pair &lt;worker_id&gt;</code> prints a code; on the new machine <code>relay-worker enroll</code> sends a key and request; the owner approves with <code>relay devices approve</code>. The worker then talks mutual TLS.</div></li>
+<li><div><b>Sign in there.</b> Run the Claude or Codex sign-in on that machine into its own <code>~/.relay-worker</code>. Same plan on two machines: same alias. Different plan: different alias.</div></li>
+<li><div><b>Nothing else changes.</b> The hub sees another heartbeat, groups the account and balances across it.</div></li>
+</ol>
+</div></section>
+
+<section class="band" id="remaining"><div class="wrap">
+<h2>What's left</h2>
+<table class="stack"><thead><tr><th>Item</th><th>State</th><th>Needs</th></tr></thead><tbody>
+<tr><td>Count Claude's cached input</td><td>Done on branch <code>claude-token-count</code> (fcd8357), all tests pass</td><td>Your OK to merge to main and install on the worker</td></tr>
+<tr><td>Second machine</td><td>Code ready (mutual TLS, pairing)</td><td>Your choice of network (Tailscale) and the machine</td></tr>
+<tr><td>Notifications</td><td>Built: ntfy, Telegram, Slack, webhook, UnifiedPush</td><td>Pick a channel; give it a token file</td></tr>
+<tr><td>Phone approvals</td><td>Built (QR pairing, passkeys)</td><td>The Android app and a reachable hub</td></tr>
+<tr><td>Signer in its own process</td><td>Built</td><td>Worth turning on once the hub is reachable from outside</td></tr>
+<tr><td>Health score and per-account caps</td><td>Not built</td><td>A decision on what to measure</td></tr>
+<tr><td>Two test tasks in review</td><td>Finished</td><td>You accept or reject them on the dashboard</td></tr>
+<tr><td>Old demo task</td><td>Queued since before the live setup</td><td>Cancel it, or leave it</td></tr>
+</tbody></table>
+</div></section>
+
+</body>
+</html>
