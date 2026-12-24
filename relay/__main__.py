@@ -8,11 +8,12 @@ import re
 from pathlib import Path
 import secrets
 import sys
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
 
-from . import budgets, operator_cli, owner_token, pipelines
+from . import budgets, db as dbs, operator_cli, owner_token, pipelines
 from .api import SLUG, create_app, worker_token_for
 from .approvals import notifiers_from
 from .triggers import ensure_secret
@@ -45,7 +46,13 @@ def doctor(state, port):
 
     check("python", sys.version_info >= (3, 11), sys.version.split()[0])
     hub = state / "hub.sqlite"
-    check("hub state", hub.exists(), str(state) if hub.exists() else f"none in {state} (run serve once on the hub)", required=False)
+    try:
+        made = dbs.exists(hub)
+    except Exception as error:
+        check("database", False, f"cannot reach it: {str(error).splitlines()[0]}")
+        made = False
+    kind = "SQLite" if dbs.url() in (None, "sqlite") else "PostgreSQL"
+    check("hub state", made, f"{state} ({kind})" if made else f"none in {state} (run serve once on the hub)", required=False)
     if (state / "owner").exists() or owner_token.in_keychain(state):
         try:
             response = httpx.get(f"http://127.0.0.1:{port}/v1/fleet", timeout=3, trust_env=False,
@@ -93,7 +100,6 @@ def serve(args, app):
     from .ca import SERVER_NAME
     from .device_api import create_worker_app
     from .gateway import Gateway, reloader, server_context
-    from urllib.parse import urlsplit
 
     hub = app.state.hub
     ca = hub.devices.ca
@@ -200,8 +206,15 @@ def main():
                                help="make the socket group-writable, for a hub running as another user in the same group")
     operator_cli.add_commands(commands)
     pipelines.add_commands(commands)
+    database = commands.add_parser("database", help="show or change where the hub keeps its data (SQLite or PostgreSQL)")
+    database_commands = database.add_subparsers(dest="database_command", required=True)
+    database_commands.add_parser("status")
+    to_postgres = database_commands.add_parser("to-postgres", help="copy everything to PostgreSQL and use it from now on")
+    to_postgres.add_argument("url", help="postgresql://USER@HOST/NAME, or - to read a URL with a password from standard input")
+    database_commands.add_parser("to-sqlite", help="copy everything back to SQLite files and use them from now on")
     args = parser.parse_args()
     state = args.state
+    dbs.configure(state)
     if args.command == "serve":
         os.umask(0o077)
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -237,13 +250,27 @@ def main():
         return
     if args.command == "dashboard":
         from .sessions import Db, dashboard_db_path, issue_login_code
-        if not (state / "hub.sqlite").exists():
+        if not dbs.exists(state / "hub.sqlite"):
             parser.error(f"No hub state in {state}: run serve first")
         db = Db(dashboard_db_path(state / "hub.sqlite"))
         code = issue_login_code(db)
         db.close()
         print(f"{args.origin or f'http://127.0.0.1:{args.port}'}/dashboard/login?code={code}")
         print("Single use, valid 5 minutes.", file=sys.stderr)
+        return
+    if args.command == "database":
+        from . import dbmove
+        os.umask(0o077)
+        if args.database_command == "status":
+            result = dbmove.status(state)
+        elif args.database_command == "to-sqlite":
+            result = dbmove.to_sqlite(state, args.port)
+        else:
+            url = sys.stdin.readline().strip() if args.url == "-" else args.url
+            if args.url != "-" and urlsplit(url).password:
+                parser.error("Other programs can see arguments: use - and pass a URL with a password on standard input")
+            result = dbmove.to_postgres(state, url, args.port)
+        print(json.dumps(result, indent=2))
         return
     if args.command == "doctor":
         sys.exit(doctor(state, args.port))

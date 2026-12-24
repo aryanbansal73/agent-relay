@@ -3,7 +3,6 @@
 import hashlib
 import json
 import re
-import sqlite3
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
@@ -12,6 +11,8 @@ from threading import Lock
 from time import time
 
 from jsonschema import Draft202012Validator, FormatChecker
+
+from . import db as dbs
 
 _SCHEMA = Path(__file__).resolve().parents[1] / "schemas" / "handoff.schema.json"
 _HANDOFF = Draft202012Validator(json.loads(_SCHEMA.read_text()), format_checker=FormatChecker())
@@ -56,31 +57,53 @@ def _prepare(project, handoff, artifacts):
     return body, expires
 
 
+_TABLES = """
+    CREATE TABLE IF NOT EXISTS members (
+        principal TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (principal, project)
+    );
+    CREATE TABLE IF NOT EXISTS handoffs (
+        id INTEGER PRIMARY KEY, project TEXT NOT NULL, handoff_id TEXT NOT NULL,
+        expires REAL, UNIQUE (project, handoff_id)
+    );
+    CREATE TABLE IF NOT EXISTS artifacts (
+        source INTEGER NOT NULL REFERENCES handoffs(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (digest, source)
+    );
+"""
+
+
+def _create(db):
+    db.execute("PRAGMA foreign_keys = ON")
+    db.executescript(_TABLES)
+    db.executescript("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS documents USING fts5(body);
+        CREATE TRIGGER IF NOT EXISTS remove_document AFTER DELETE ON handoffs BEGIN
+            DELETE FROM documents WHERE rowid = old.id;
+        END;
+    """)
+
+
+def _create_postgres(db):
+    db.executescript(_TABLES)
+    # Words are split on anything that is not a letter or digit, as the SQLite index does.
+    db.raw("""
+        CREATE TABLE IF NOT EXISTS documents (
+            rowid BIGINT PRIMARY KEY REFERENCES handoffs(id) ON DELETE CASCADE, body TEXT NOT NULL,
+            words TSVECTOR GENERATED ALWAYS AS
+                (to_tsvector('simple', regexp_replace(body, '[^[:alnum:]]+', ' ', 'g'))) STORED
+        )
+    """)
+    db.raw("CREATE INDEX IF NOT EXISTS documents_words ON documents USING gin (words)")
+
+
 class Memory:
     """Only the trusted local owner should be able to call grant and revoke."""
 
     def __init__(self, path):
         self._lock = Lock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.executescript("""
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS members (
-                principal TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (principal, project)
-            );
-            CREATE TABLE IF NOT EXISTS handoffs (
-                id INTEGER PRIMARY KEY, project TEXT NOT NULL, handoff_id TEXT NOT NULL,
-                expires REAL, UNIQUE (project, handoff_id)
-            );
-            CREATE VIRTUAL TABLE IF NOT EXISTS documents USING fts5(body);
-            CREATE TRIGGER IF NOT EXISTS remove_document AFTER DELETE ON handoffs BEGIN
-                DELETE FROM documents WHERE rowid = old.id;
-            END;
-            CREATE TABLE IF NOT EXISTS artifacts (
-                source INTEGER NOT NULL REFERENCES handoffs(id) ON DELETE CASCADE,
-                digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (digest, source)
-            );
-        """)
-
+        self._db = dbs.connect(path)
+        with self._lock, self._db as db:
+            (_create_postgres if dbs.is_postgres(db) else _create)(db)
     def close(self):
         with self._lock:
             self._db.close()
@@ -128,6 +151,13 @@ class Memory:
             terms = re.findall(r"[^\W_]+", query) if isinstance(query, str) else []
             if not terms:
                 raise ValueError("Provide a search term")
+            if dbs.is_postgres(db):
+                rows = db.raw("""
+                    SELECT d.body FROM handoffs h JOIN documents d ON d.rowid = h.id
+                    WHERE h.project = %s AND (h.expires IS NULL OR h.expires > %s)
+                      AND d.words @@ plainto_tsquery('simple', %s) ORDER BY h.id DESC
+                """, (project, time(), " ".join(terms)))
+                return [json.loads(row[0]) for row in rows]
             match = " ".join(f'"{term}"' for term in terms)
             rows = db.execute("""
                 SELECT d.body FROM handoffs h JOIN documents d ON d.rowid = h.id

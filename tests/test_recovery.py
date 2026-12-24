@@ -8,11 +8,13 @@ from zipfile import ZipFile
 from cryptography.fernet import Fernet
 import pytest
 
-from relay import recovery, devices, ca
+from relay import recovery, devices, ca, db as dbs
 from relay.memory import Memory
 from relay.reproduce import diagnose
 from relay.store import Store
 from relay.worker import plan
+
+pytestmark = pytest.mark.skipif(dbs.url() is not None, reason="archives hold SQLite files; test_database covers PostgreSQL")
 
 
 def seed(state):

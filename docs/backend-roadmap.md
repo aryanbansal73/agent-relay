@@ -1,6 +1,6 @@
 # Backend roadmap
 
-Status: accepted 2026-12-23. Steps 1 to 3 and 9 are implemented; the rest are planned.
+Status: accepted 2026-12-23. The status column is current as of 2026-12-25.
 
 Agent Relay serves one owner with a handful of machines. One hub process handles that load, and
 the core flow (plan, approve the exact digest, lease, run) is safest as one transaction in one
@@ -17,7 +17,7 @@ Priority is value to the owner divided by effort and risk.
 | 3 | Certificate signer in its own process | A bug in the web-facing hub can no longer read the CA private key or mint worker certificates | Medium | Done (opt-in: `relay signer`) |
 | 4 | Owner token in the macOS Keychain | Other programs running as you can't read the token from a file | Small | Done (opt-in: `relay owner-token to-keychain`) |
 | 5 | Provider credential broker | The agent gets a short-lived proxy token, never the real API key | Medium (Rust worker) | Done for Claude subscription tokens (opt-in `credential.broker`); not possible for Codex's ChatGPT sign-in |
-| 6 | One storage layer, then a Postgres option | One transaction across tasks, devices and memory, real backups, many workers at once | Large | Planned |
+| 6 | One storage layer, then a Postgres option | One transaction across tasks, devices and memory, real backups, many workers at once | Large | Done (opt-in): [SQLite or PostgreSQL](database.md) |
 | 7 | OpenTelemetry export | Traces and cost per agent and effort level in Grafana or similar; data for smarter routing | Medium | Planned |
 | 8 | macOS sandbox | Lets a Mac run code tasks | Large | Seatbelt backend done; VM per job later |
 | 9 | Hosted hub on an always-on box over Tailscale | Keeps running when the laptop sleeps | Small (docs, service files) | Done (`relay service`) |
@@ -84,9 +84,8 @@ On an always-on Mac mini or Linux box on your tailnet, this is the whole deploym
   generic password and read it at start-up, with the file as a fallback on Linux.
 - **Credential broker (5):** the worker's egress proxy injects the provider key into requests to
   the provider host, and the agent's environment gets a random placeholder.
-- **Storage (6):** first fold the six SQLite files behind one storage interface with
-  migrations, then add a Postgres back end behind the same interface. Memory search moves from
-  FTS5 to Postgres full-text plus pgvector.
+- **Storage (6):** done as one interface over SQLite or PostgreSQL. Memory search uses Postgres
+  full-text there. Vector search (pgvector) is not built.
 - **macOS sandbox (8):** done first as a native Seatbelt backend (`worker/src/sandbox/macos.rs`,
   see "macOS sandbox" in the worker protocol): no access to your home folder, network only through
   the allowlisting proxy, a reaper that kills the job if the worker dies. It runs as your own user

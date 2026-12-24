@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from relay import db as dbs
 from relay.api import create_app, worker_token_for
 from relay.routing import iso
 from relay.store import Store
@@ -308,6 +309,7 @@ def test_artifact_upload_refused_after_lease_expiry(hub):
     assert hub.worker.post(url, json={"kind": "report", "content": "x"}).status_code == 409
 
 
+@pytest.mark.skipif(dbs.url() is not None, reason="old hubs are SQLite files")
 def test_v1_database_upgrades_in_place(tmp_path):
     path = tmp_path / "hub.sqlite"
     with closing(sqlite3.connect(path)) as db:

@@ -2,14 +2,13 @@
 
 import hashlib
 import json
-import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import accounts, budgets, control, effort, modes, pipelines, policies, profiles, reconcile, routing, steering, team
+from . import accounts, budgets, control, db as dbs, effort, modes, pipelines, policies, profiles, reconcile, routing, steering, team
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 4
@@ -136,8 +135,7 @@ class Store:
         self.max_project_usd_per_day = max_project_usd_per_day
         self._lock = Lock()
         self.on_commit = []  # callables run after each transaction commits (relay.live)
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = dbs.connect(path)
         self._db.execute("PRAGMA foreign_keys = ON")
         with self._transaction() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -254,8 +252,9 @@ class Store:
         until = min(until, self._now() + MAX_LIMIT_SECONDS)
         db.execute("""
             INSERT INTO adapter_limits VALUES (?, ?, ?, ?)
-            ON CONFLICT (worker_id, adapter) DO UPDATE SET until = max(until, excluded.until),
-                reason = CASE WHEN excluded.until >= until THEN excluded.reason ELSE reason END
+            ON CONFLICT (worker_id, adapter) DO UPDATE SET
+                until = CASE WHEN adapter_limits.until > excluded.until THEN adapter_limits.until ELSE excluded.until END,
+                reason = CASE WHEN excluded.until >= adapter_limits.until THEN excluded.reason ELSE adapter_limits.reason END
         """, (worker_id, adapter, until, reason))
 
     def limits(self):

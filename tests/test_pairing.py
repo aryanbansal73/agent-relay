@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from pairing_kit import Hub, csr_pem, key_pem, new_key
+from relay import db as dbs
 from relay.api import worker_token_for
 from relay.ca import CA, spki_fingerprint
 from relay.gateway import reloader, server_context
@@ -45,7 +46,11 @@ def test_pairing_code_shape_and_storage(hub, tmp_path):
     der = hub.ca.certificate.public_bytes(serialization.Encoding.DER)
     assert issued["hub_fingerprint"] == "sha256:" + hashlib.sha256(der).hexdigest()
     # Only the code's SHA-256 is stored.
-    raw = (tmp_path / "hub.sqlite.devices.sqlite").read_bytes()
+    if dbs.url():
+        with dbs.connect(tmp_path / "hub.sqlite.devices.sqlite") as db:
+            raw = repr([tuple(r) for r in db.execute("SELECT * FROM pairing_codes")]).encode()
+    else:
+        raw = (tmp_path / "hub.sqlite.devices.sqlite").read_bytes()
     assert issued["code"].encode() not in raw and issued["code"].replace("-", "").encode() not in raw
     # The CA directory and keys are private to the owner.
     assert stat.S_IMODE(os.stat(tmp_path / "ca").st_mode) == 0o700
@@ -286,5 +291,5 @@ def test_cli_pairing(tmp_path):
         assert secret not in output
     ca_key = (tmp_path / "ca" / "ca.key").read_text().splitlines()[1]
     assert ca_key not in output
-    with sqlite3.connect(tmp_path / "hub.sqlite.devices.sqlite") as db:
-        assert db.execute("SELECT count(*) FROM certs WHERE state = 'revoked'").fetchone() == (1,)
+    with dbs.connect(tmp_path / "hub.sqlite.devices.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM certs WHERE state = 'revoked'").fetchone()[0] == 1

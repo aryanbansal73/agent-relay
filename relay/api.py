@@ -21,7 +21,7 @@ from .memory_api import install_memory
 from .ca import CA
 from .device_api import HubContext, install_devices, refuse_device_ids_locally
 from .devices import Devices
-from . import budgets, modes, team
+from . import budgets, db as dbs, modes, team
 from .live import Live, install_live
 from .push import install_push
 from .signer import RemoteCA
@@ -117,7 +117,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
 
     triggers = Triggers(str(path) + ".triggers.sqlite", trigger_submit, lambda t: validate(TASK, t), clock=clock)
     memory_path = Path(str(path) + ".memory.sqlite")
-    bootstrap = not memory_path.exists()
+    bootstrap = not dbs.exists(memory_path)
     memory = Memory(memory_path)
     if bootstrap:
         for project in PROJECTS:

@@ -6,10 +6,11 @@ the places where it already commits state; each call is one line there.
 """
 import json
 import secrets
-import sqlite3
 from datetime import datetime, timezone
 from threading import Lock
 from time import time
+
+from . import db as dbs
 
 SPAN_NAMES = ("submit", "plan", "decision", "claim", "event", "artifact", "escalate")
 
@@ -22,14 +23,13 @@ class Traces:
     def __init__(self, path, *, clock=None):
         self._now = clock or time
         self._lock = Lock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = dbs.connect(path)
         with self._lock, self._db as db:
             db.execute("CREATE TABLE IF NOT EXISTS traces (task_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL)")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS spans (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, span_id TEXT NOT NULL,
-                    parent_span_id TEXT, name TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL,
+                    parent_span_id TEXT, name TEXT NOT NULL, start REAL NOT NULL, "end" REAL NOT NULL,
                     worker_id TEXT, attempt_id TEXT, attributes TEXT NOT NULL
                 )
             """)
@@ -69,7 +69,7 @@ class Traces:
                                         "ORDER BY id LIMIT 1", (task_id,)).fetchone()
                 parent = row[0] if row else None
             db.execute("""
-                INSERT INTO spans (task_id, span_id, parent_span_id, name, start, end, worker_id, attempt_id, attributes)
+                INSERT INTO spans (task_id, span_id, parent_span_id, name, start, "end", worker_id, attempt_id, attributes)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (task_id, span_id, parent, name, start, end, worker, attempt,
                   json.dumps(attributes, sort_keys=True, default=str)))
