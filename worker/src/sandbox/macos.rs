@@ -424,6 +424,7 @@ pub fn probe_with(init_exe: &Path) -> Result<(), SandboxError> {
         host_uid: None,
         host_gid: None,
         init_exe: Some(init_exe.to_path_buf()),
+        broker: None,
     };
     let mut job = spawn(&spec)?;
     match job.wait_timeout(Duration::from_secs(20))? {
@@ -485,7 +486,7 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
         Egress::None => (None, None),
         Egress::Allow(list) => {
             let socket = runtime.path.join("proxy.sock");
-            let proxy = proxy::Proxy::start(&socket, list.clone(), None)?;
+            let proxy = proxy::Proxy::start(&socket, list.clone(), None, spec.broker.clone())?;
             (Some(proxy), Some(TcpFront::start(socket)?))
         }
     };

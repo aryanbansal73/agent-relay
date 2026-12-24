@@ -156,6 +156,7 @@ pub fn probe_with(init_exe: &Path) -> Result<(), SandboxError> {
         host_uid: ids.map(|i| i.0),
         host_gid: ids.map(|i| i.1),
         init_exe: Some(init_exe.to_path_buf()),
+        broker: None,
     };
     let result = (|| {
         let mut job = spawn(&spec)?;
@@ -211,7 +212,7 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
     let runtime = spawner::RuntimeDir::create(owner)?;
     let proxy = match &spec.egress {
         Egress::None => None,
-        Egress::Allow(list) => Some(proxy::Proxy::start(&runtime.socket(), list.clone(), owner)?),
+        Egress::Allow(list) => Some(proxy::Proxy::start(&runtime.socket(), list.clone(), owner, spec.broker.clone())?),
     };
     let cgroup = spec.limits.max_procs.and_then(spawner::Cgroup::try_create);
     let mut names = Vec::new();

@@ -16,7 +16,7 @@ Priority is value to the owner divided by effort and risk.
 | 2 | Instant phone push (UnifiedPush endpoint per phone) | Approval requests reach the phone in seconds, not up to 15 minutes, without a Google account | Small (hub), medium (app) | Hub done; app next |
 | 3 | Certificate signer in its own process | A bug in the web-facing hub can no longer read the CA private key or mint worker certificates | Medium | Done (opt-in: `relay signer`) |
 | 4 | Owner token in the macOS Keychain | Other programs running as you can't read the token from a file | Small | Planned |
-| 5 | Provider credential broker | The agent gets a short-lived proxy token, never the real API key | Medium (Rust worker) | Planned |
+| 5 | Provider credential broker | The agent gets a short-lived proxy token, never the real API key | Medium (Rust worker) | Done for Claude subscription tokens (opt-in `credential.broker`); not possible for Codex's ChatGPT sign-in |
 | 6 | One storage layer, then a Postgres option | One transaction across tasks, devices and memory, real backups, many workers at once | Large | Planned |
 | 7 | OpenTelemetry export | Traces and cost per agent and effort level in Grafana or similar; data for smarter routing | Medium | Planned |
 | 8 | macOS sandbox | Lets a Mac run code tasks | Large | Seatbelt backend done; VM per job later |
