@@ -13,6 +13,15 @@ pub fn uses_oauth(cfg: &AdapterConfig) -> bool {
     cfg.credential.as_ref().is_some_and(|c| c.env == OAUTH_ENV)
 }
 
+/// All input Claude read: Claude Code reports cached input apart from `input_tokens`, while
+/// Codex's `input_tokens` already includes it, so the hub compares like with like.
+fn input_tokens(result: &Value) -> Option<u64> {
+    let field = |k: &str| result.pointer(&format!("/usage/{k}")).and_then(Value::as_u64);
+    let base = field("input_tokens")?;
+    Some(["cache_read_input_tokens", "cache_creation_input_tokens"].iter()
+        .fold(base, |sum, k| sum.saturating_add(field(k).unwrap_or(0))))
+}
+
 pub fn invocation(cfg: &AdapterConfig, ctx: &InvocationContext) -> Invocation {
     let binary = cfg.binary.clone().unwrap_or_default();
     let mut argv = vec![binary.to_string_lossy().into_owned()];
@@ -164,7 +173,7 @@ impl StreamParser for ClaudeParser {
                 let mut items = vec![];
                 let usage = Usage {
                     source: "client_estimate",
-                    input_tokens: v.pointer("/usage/input_tokens").and_then(Value::as_u64),
+                    input_tokens: input_tokens(&v),
                     output_tokens: v.pointer("/usage/output_tokens").and_then(Value::as_u64),
                     cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
                 };
@@ -300,6 +309,18 @@ mod tests {
         }
         assert_eq!(inv.destinations[0].to_string(), "api.anthropic.com:443");
         assert!(inv.ro_binds.iter().any(|(h, _)| h.to_str() == Some("/usr/local/lib/node_modules")));
+    }
+
+    #[test]
+    fn cached_input_counts_as_input() {
+        let with = serde_json::json!({"usage": {"input_tokens": 4, "cache_read_input_tokens": 20000,
+                                                "cache_creation_input_tokens": 3000, "output_tokens": 378}});
+        assert_eq!(input_tokens(&with), Some(23004));
+        let without = serde_json::json!({"usage": {"input_tokens": 48210, "output_tokens": 3120}});
+        assert_eq!(input_tokens(&without), Some(48210));
+        let huge = serde_json::json!({"usage": {"input_tokens": u64::MAX, "cache_read_input_tokens": 5}});
+        assert_eq!(input_tokens(&huge), Some(u64::MAX));
+        assert_eq!(input_tokens(&serde_json::json!({"usage": {"cache_read_input_tokens": 5}})), None);
     }
 
     #[test]
