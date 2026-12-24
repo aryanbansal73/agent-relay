@@ -13,7 +13,7 @@ Set each machine up with the [Claude](setup.md#use-your-claude-subscription) or 
 2. If the routing profile for that kind of task prefers an agent, that agent goes first.
 3. Among the subscriptions that are left, the one with the fewest open tasks wins. A tie goes to the one that used the fewest tokens in the last 5 hours, then to its least busy machine. The order of the task's allowed agents only decides what is still equal, or when an API key is also in the running.
 
-A subscription runs at most 3 tasks at once over all its machines.
+A subscription runs at most 3 tasks at once over all its machines. Token counts include cached input for both Claude Code and Codex, so the two are compared alike.
 
 ## When a plan runs out
 
