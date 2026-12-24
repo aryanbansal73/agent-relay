@@ -20,7 +20,7 @@ Priority is value to the owner divided by effort and risk.
 | 6 | One storage layer, then a Postgres option | One transaction across tasks, devices and memory, real backups, many workers at once | Large | Done (opt-in): [SQLite or PostgreSQL](database.md) |
 | 7 | OpenTelemetry export | Traces and cost per agent and effort level in Grafana or similar; data for smarter routing | Medium | Done (opt-in): [telemetry](telemetry.md) |
 | 8 | macOS sandbox | Lets a Mac run code tasks | Large | Seatbelt backend done; VM per job later |
-| 9 | Hosted hub on an always-on box over Tailscale | Keeps running when the laptop sleeps | Small (docs, service files) | Done (`relay service`) |
+| 9 | Hosted hub on an always-on box over Tailscale | Keeps running when the laptop sleeps | Small (docs, service files) | Done (setup only, needs a computer that stays on): [always on](always-on.md) |
 
 ## 1. Live updates stream
 

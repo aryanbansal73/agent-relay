@@ -160,7 +160,7 @@ Sign in again on every machine: OpenAI says not to [share one `auth.json`](https
 
 ## 7. Add another machine, Tailscale style
 
-Put the hub and your workers on one private network, such as a tailnet, and expose only the worker port to workers.
+Put the hub and your workers on one private network, such as a tailnet, and expose only the worker port to workers. [Always on](always-on.md) sets this up with one command and keeps the hub running.
 
 1. Start the hub with the worker listener on its tailnet address:
    ```sh

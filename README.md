@@ -158,6 +158,7 @@ Tasks can also start from a GitHub label, a pull request comment or a schedule, 
 | [Architecture](docs/architecture.md) | Routing, worker protocol, storage, memory and recovery |
 | [Setup and usage guide](docs/setup.md) | Install, pair machines, sign in to agents, run tasks and troubleshoot |
 | [Two devices on OAuth](docs/oauth-devices.md) | Why each device signs in for itself, how similar projects do it, and how to add a second device |
+| [Always on](docs/always-on.md) | Keep the hub running, reach it from other devices, or move it to another computer |
 | [Telemetry](docs/telemetry.md) | Chart task times, tokens and cost in Grafana or another OpenTelemetry tool |
 | [SQLite or PostgreSQL](docs/database.md) | Move the hub's data to PostgreSQL, and back |
 | [Many machines on subscriptions](docs/subscriptions.md) | How the hub balances plans, waits out limits and reacts to suspensions |
