@@ -6,7 +6,6 @@ after every store commit in this process, and at least every `poll` seconds for 
 """
 import asyncio
 import json
-import sqlite3
 from threading import Lock
 from time import monotonic
 
@@ -14,7 +13,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import team
+from . import db as dbs, team
 
 SNAPSHOT = """
     SELECT t.task_id, t.status, t.version, t.attempts,
@@ -30,8 +29,7 @@ class Live:
     def __init__(self, hub_path, *, poll=2.0, keepalive=15.0, min_gap=0.25):
         self.poll, self.keepalive, self.min_gap = poll, keepalive, min_gap
         self.lifetime = STREAM_SECONDS
-        self._db = sqlite3.connect(f"file:{hub_path}?mode=ro", uri=True, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = dbs.connect(hub_path, read_only=True)
         self._db_lock = Lock()
         self._subs = set()
         self._closed = False

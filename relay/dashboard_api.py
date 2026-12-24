@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import secrets
 import socket
-import sqlite3
 from threading import Lock
 from urllib.parse import urlsplit
 
@@ -17,8 +16,8 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import access, team
-from .approvals import Approvals, WebhookNotifier
+from . import access, db as dbs, team
+from .approvals import Approvals, SlackNotifier, TelegramNotifier, WebhookNotifier
 from .passkeys import PasskeyError, Passkeys
 from .phones import PREFIX as PHONE_PREFIX, Phones, refuse_for_phone
 from .push import PushNotifier
@@ -85,8 +84,7 @@ class Dashboard:
                                    recipients=self._recipients, may_approve=self._may_approve)
         self.owner = [Depends(self.owner_auth)]
         self._reader_lock = Lock()
-        self._reader = sqlite3.connect(f"file:{self.hub_path}?mode=ro", uri=True, check_same_thread=False)
-        self._reader.row_factory = sqlite3.Row
+        self._reader = dbs.connect(self.hub_path, read_only=True)
 
     # Lifecycle hooks used by create_app
     def start(self):

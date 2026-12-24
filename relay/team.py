@@ -16,7 +16,7 @@ import json
 import re
 import secrets
 
-from . import budgets
+from . import budgets, db as dbs
 
 OWNER = "owner"
 ROLES = ("viewer", "member", "maintainer", "owner")
@@ -80,7 +80,12 @@ def ensure(db, now):
             action TEXT NOT NULL, target TEXT, detail TEXT)
     """.split(";"):
         db.execute(statement)
-    for verb in ("UPDATE", "DELETE"):
+    if dbs.is_postgres(db):
+        db.raw("""CREATE OR REPLACE FUNCTION audit_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+                  BEGIN RAISE EXCEPTION 'The audit log is append-only' USING ERRCODE = 'restrict_violation'; END $$""")
+        db.raw("""CREATE OR REPLACE TRIGGER audit_no_change BEFORE UPDATE OR DELETE OR TRUNCATE ON audit
+                  FOR EACH STATEMENT EXECUTE FUNCTION audit_append_only()""")
+    for verb in () if dbs.is_postgres(db) else ("UPDATE", "DELETE"):
         db.execute(f"""CREATE TRIGGER IF NOT EXISTS audit_no_{verb.lower()} BEFORE {verb} ON audit
                        BEGIN SELECT RAISE(ABORT, 'The audit log is append-only'); END""")
     db.execute("INSERT OR IGNORE INTO members VALUES (?, 'Owner', 'owner', 'owner', 1, ?, NULL)", (OWNER, now))

@@ -16,11 +16,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import httpx
 import uvicorn
 
+from relay import db as dbs, dbmove
 from relay.api import create_app, worker_token_for
 
 
@@ -186,6 +188,13 @@ class Hub:
 
     def raw_state(self):
         """Every byte the hub persisted: both SQLite databases and any journal files (not the token files)."""
+        if dbs.url():
+            out = b""
+            for path in dbmove.paths(self.state).values():
+                with closing(dbs.connect(path)) as db:
+                    for table in dbmove._tables(db):
+                        out += repr([tuple(row) for row in db.execute(f"SELECT * FROM {table}")]).encode()
+            return out
         files = sorted(p for p in self.state.iterdir() if p.is_file() and ".sqlite" in p.name)
         assert files, "the hub has no database files"
         return b"".join(path.read_bytes() for path in files)

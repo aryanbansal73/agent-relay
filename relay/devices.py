@@ -7,7 +7,6 @@ import base64
 import hashlib
 import re
 import secrets
-import sqlite3
 from contextlib import contextmanager
 from threading import Lock
 from time import time
@@ -16,7 +15,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
 
-from . import ca as calib
+from . import ca as calib, db as dbs
 from .routing import MOCK_WORKER, iso
 
 SLUG = r"^[a-z0-9][a-z0-9._-]{0,63}$"
@@ -75,8 +74,7 @@ class Devices:
         self.ca = ca
         self._now = clock or time
         self._lock = Lock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = dbs.connect(path)
         with self._transaction() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
@@ -326,7 +324,8 @@ class Devices:
 
     def record_lease(self, lease_id, worker_id):
         with self._transaction() as db:
-            db.execute("INSERT OR REPLACE INTO device_leases VALUES (?, ?)", (lease_id, worker_id))
+            db.execute("INSERT INTO device_leases VALUES (?, ?) "
+                       "ON CONFLICT (lease_id) DO UPDATE SET worker_id = excluded.worker_id", (lease_id, worker_id))
 
     def lease_owner(self, lease_id):
         with self._transaction() as db:

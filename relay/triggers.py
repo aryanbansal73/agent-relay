@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +20,8 @@ from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import db as dbs
 
 GITHUB_PATH = "/v1/triggers/github"
 MAX_WEBHOOK_BYTES = 1_000_000
@@ -91,8 +92,7 @@ class Triggers:
         self._submit = submit  # (idempotency_key, task) -> task read; owner-submission checks apply
         self._validate = validate_task
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db = dbs.connect(path)
         with self._lock, self._db as db:
             db.execute("CREATE TABLE IF NOT EXISTS repos (repo TEXT PRIMARY KEY, name TEXT NOT NULL, template TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS schedules (

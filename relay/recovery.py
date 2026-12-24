@@ -16,6 +16,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from . import db as dbs
 from .memory import _prepare
 from .store import _assignment, SCHEMA_VERSION
 from hashlib import sha256
@@ -73,6 +74,15 @@ def check(db, name):
 
 
 def backup(state, archive, key):
+    if dbs.url() in (None, "sqlite"):
+        return _backup(state, archive, key)
+    from .dbmove import copy
+    with TemporaryDirectory(dir=state) as staging:  # the archive always holds SQLite files
+        copy(state, dbs.url(), "sqlite", into=staging)
+        _backup(Path(staging), archive, key)
+
+
+def _backup(state, archive, key):
     cipher = Fernet(key.read_bytes())
     content = BytesIO()
     names = [HUB, MEMORY] + [n for n in OPTIONAL if (state / n).exists()]
@@ -209,6 +219,7 @@ def main():
     elif args.command == "verify":
         print(json.dumps(verify(args.archive, args.key), indent=2))
     elif args.command == "backup":
+        dbs.configure(args.state)
         backup(args.state, args.archive, args.key)
     else:
         restore(args.state, args.archive, args.key)

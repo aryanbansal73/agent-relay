@@ -12,6 +12,7 @@ from time import time
 
 import httpx
 
+from . import db as dbs
 from .passkeys import PasskeyError, b64d, challenge_for
 
 REQUEST_SECONDS = 15 * 60
@@ -200,7 +201,7 @@ class Approvals:
             return
         ids = self._review_ids()
         with self.db.tx() as c:
-            seeding = c.execute("SELECT 1 FROM sqlite_master WHERE name = 'review_notices'").fetchone() is None
+            seeding = not dbs.has_table(c, "review_notices")
             c.execute("CREATE TABLE IF NOT EXISTS review_notices (task_id TEXT PRIMARY KEY)")
             fresh = [t for t in ids if c.execute("SELECT 1 FROM review_notices WHERE task_id = ?", (t,)).fetchone() is None]
             c.executemany("INSERT INTO review_notices VALUES (?)", [(t,) for t in fresh])

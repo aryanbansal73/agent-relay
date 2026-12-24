@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from relay import access
+from relay import access, db as dbs
 from relay.api import create_app, worker_token_for
 from relay.passkeys import challenge_for
 from test_dashboard import HOST, ORIGIN, RP_ID, TASK, Authenticator, Clock, b64d, bearer, login, same_origin
@@ -125,7 +125,7 @@ def test_an_invite_works_once_and_shows_only_the_projects_it_names(hub):
     assert TestClient(hub, base_url=HOST).post("/dashboard/join", json={"code": code}, headers={"Origin": HOST}).status_code == 403
     assert [t["task"]["project"] for t in asha.get("/v1/dashboard/tasks").json()] == ["web"]
     assert [p["project"] for p in asha.get("/v1/projects").json()] == ["web"]
-    assert code not in sqlite3.connect(hub.state.path).execute("SELECT group_concat(code_hash) FROM invites").fetchone()[0]
+    assert code not in dbs.connect(hub.state.path).execute("SELECT code_hash FROM invites").fetchone()[0]
 
 
 def test_an_invite_expires_and_dies_with_its_makers_role(hub):
@@ -509,10 +509,11 @@ def test_the_audit_log_cannot_be_rewritten_and_holds_no_text(hub):
     log = bearer(hub).get("/v1/team/audit").json()
     assert {"invite.create", "member.join", "task.create"} <= {line["action"] for line in log}
     assert "private objective" not in json.dumps(log)
-    db = sqlite3.connect(hub.state.path)
+    db = dbs.connect(hub.state.path)
     for statement in ("DELETE FROM audit", "UPDATE audit SET actor = 'x'"):
-        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        with pytest.raises(Exception, match="append-only"):
             db.execute(statement)
+        db.rollback()
 
 
 def test_people_can_rename_themselves_but_keep_their_handle(hub):
@@ -534,6 +535,7 @@ def test_a_phone_cannot_change_the_team(hub):
 
 # Someone working alone sees what they saw before
 
+@pytest.mark.skipif(dbs.url() is not None, reason="old hubs are SQLite files")
 def test_an_old_hub_upgrades_to_one_owner(tmp_path):
     from relay.sessions import dashboard_db_path
     path = tmp_path / "hub.sqlite"

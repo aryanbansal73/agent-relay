@@ -6,9 +6,10 @@ sign in. The `dashboard` CLI command writes a login code into the same file the 
 from contextlib import contextmanager
 import hashlib
 import secrets
-import sqlite3
 from threading import RLock
 from time import time
+
+from . import db as dbs
 
 CODE_SECONDS = 300
 SESSION_SECONDS = 12 * 3600
@@ -24,8 +25,7 @@ class Db:
 
     def __init__(self, path):
         self._lock = RLock()
-        self._db = sqlite3.connect(path, check_same_thread=False, timeout=10)
-        self._db.row_factory = sqlite3.Row
+        self._db = dbs.connect(path)
         self.exec_script("""
             CREATE TABLE IF NOT EXISTS login_codes (
                 code_hash TEXT PRIMARY KEY, expires REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0);
