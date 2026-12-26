@@ -6,11 +6,15 @@
 //! as "host:port" (or "invalid-request"). DNS is resolved here, on the host.
 //! Nothing is logged: no URLs, no headers, no credentials.
 //!
+//! A session may name a Unix socket to ask instead of refusing outright: one JSON line
+//! `{"host":...,"port":...}` goes out and `{"allow":true}` lets this one connection through.
+//! No answer, a closed socket or anything else is a refusal.
+//!
 //! An optional sign-in broker ([`Broker`]) adds one plain-HTTP name that this proxy serves
 //! itself: the agent holds only a per-job placeholder, and the real sign-in is added here,
 //! on the host, on the way to the provider's one fixed host over TLS.
 
-use super::{Broker, Destination};
+use super::{Broker, BrokerHeader, Destination};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -78,6 +82,7 @@ pub(crate) fn splice_limited<A: Duplex, B: Duplex>(a: A, b: B, to_b: &[u8], up_l
 struct Shared {
     allow: Vec<Destination>,
     broker: Option<Broker>,
+    ask: Option<PathBuf>,
     denied: Mutex<Vec<String>>,
     conns: Mutex<HashMap<u64, UnixStream>>,
     next: AtomicU64,
@@ -92,7 +97,7 @@ pub(crate) struct Proxy {
 
 impl Proxy {
     /// Bind `path` (owned by uid/gid when the supervisor is root) and start serving.
-    pub(crate) fn start(path: &Path, allow: Vec<Destination>, owner: Option<(u32, u32)>, broker: Option<Broker>) -> io::Result<Proxy> {
+    pub(crate) fn start(path: &Path, allow: Vec<Destination>, owner: Option<(u32, u32)>, broker: Option<Broker>, ask: Option<PathBuf>) -> io::Result<Proxy> {
         let listener = UnixListener::bind(path)?;
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
@@ -100,6 +105,7 @@ impl Proxy {
         let shared = Arc::new(Shared {
             allow,
             broker,
+            ask,
             denied: Mutex::new(Vec::new()),
             conns: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
@@ -195,7 +201,8 @@ fn handle(mut client: UnixStream, s: &Shared) {
             return broker_forward(client, b, head, rest, *body);
         }
     }
-    if !s.allow.iter().any(|a| a.port == dest.port && a.host.eq_ignore_ascii_case(&dest.host)) {
+    let listed = s.allow.iter().any(|a| a.port == dest.port && a.host.eq_ignore_ascii_case(&dest.host));
+    if !listed && !s.ask.as_deref().is_some_and(|sock| ask(sock, dest)) {
         record(s, dest.to_string());
         return respond(&mut client, "403 Forbidden");
     }
@@ -220,24 +227,55 @@ fn handle(mut client: UnixStream, s: &Shared) {
     }
 }
 
+/// How long a person may take to answer. The program's own timeout is usually shorter; the
+/// answer is kept by whoever holds the socket, so its next try goes through.
+const ASK_DEADLINE: Duration = Duration::from_secs(600);
+
+/// Ask the session's owner about one destination. Anything but a clear yes is a no.
+fn ask(socket: &Path, dest: &Destination) -> bool {
+    let answer = || -> io::Result<bool> {
+        let mut c = UnixStream::connect(socket)?;
+        c.set_read_timeout(Some(ASK_DEADLINE))?;
+        let question = serde_json::json!({ "host": dest.host, "port": dest.port });
+        c.write_all(format!("{question}\n").as_bytes())?;
+        let mut line = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !line.contains(&b'\n') && line.len() < 1024 {
+            let n = c.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            line.extend_from_slice(&chunk[..n]);
+        }
+        let v: serde_json::Value = serde_json::from_slice(&line)?;
+        Ok(v.get("allow") == Some(&serde_json::Value::Bool(true)))
+    };
+    answer().unwrap_or(false)
+}
+
 /// Rewrite a request head (already origin-form, `Connection: close`) for the broker's upstream:
 /// Host becomes the upstream host and the one `Authorization` header must carry the placeholder,
-/// which is swapped for the secret. No other header changes. None = refuse.
+/// which is swapped for the secret (or the one `x-api-key`, for a broker that signs in with a key).
+/// No other header changes. None = refuse.
 fn broker_head(head: &[u8], b: &Broker) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(head).ok()?;
     let mut out = String::with_capacity(text.len() + b.secret.len());
     let mut auth = 0;
+    let (carries, label) = match b.header {
+        BrokerHeader::Authorization => ("authorization", "Authorization"),
+        BrokerHeader::XApiKey => ("x-api-key", "x-api-key"),
+    };
     for (i, line) in text.split("\r\n").enumerate() {
         let name = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
         if i > 0 && name == "host" {
             out.push_str(&format!("Host: {}", b.upstream.host));
-        } else if i > 0 && name == "authorization" {
+        } else if i > 0 && name == carries {
             auth += 1;
             if line.split_once(':')?.1.trim() != b.placeholder {
                 return None;
             }
-            out.push_str(&format!("Authorization: {}", b.secret));
-        } else if i > 0 && (name == "x-api-key" || name == "proxy-authorization") {
+            out.push_str(&format!("{label}: {}", b.secret));
+        } else if i > 0 && matches!(name.as_str(), "authorization" | "x-api-key" | "proxy-authorization") {
             return None;
         } else {
             out.push_str(line);
@@ -426,6 +464,7 @@ mod tests {
             upstream: Destination::parse(upstream).unwrap(),
             placeholder: "Bearer relay-placeholder-0123".into(),
             secret: "Bearer real-secret-xyz".into(),
+            header: BrokerHeader::Authorization,
             trust,
         }
     }
@@ -488,7 +527,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pki.ca_der.clone()).unwrap();
         let (_dir, path) = socket_path("broker");
-        let proxy = Proxy::start(&path, vec![], None, Some(broker(Some(Arc::new(roots)), &format!("localhost:{port}")))).unwrap();
+        let proxy = Proxy::start(&path, vec![], None, Some(broker(Some(Arc::new(roots)), &format!("localhost:{port}"))), None).unwrap();
 
         let mut c = UnixStream::connect(&path).unwrap();
         c.write_all(&broker_request("Bearer relay-placeholder-0123", "", "{\"x\":1}")).unwrap();
@@ -549,7 +588,7 @@ mod tests {
         let mut b = broker(Some(Arc::new(roots)), &format!("localhost:{port}"));
         b.placeholder = "Bearer relay-placeholder-e2e".into();
         b.secret = "Bearer sk-ant-oat01-dummy-real".into();
-        let proxy = Proxy::start(&path, vec![], None, Some(b)).unwrap();
+        let proxy = Proxy::start(&path, vec![], None, Some(b), None).unwrap();
         // The sandbox's 127.0.0.1:3128 front, as init provides it.
         let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let front_port = front.local_addr().unwrap().port();
@@ -642,7 +681,7 @@ mod tests {
     #[test]
     fn connections_are_capped() {
         let (_d, path) = socket_path("cap");
-        let proxy = Proxy::start(&path, vec![], None, None).unwrap();
+        let proxy = Proxy::start(&path, vec![], None, None, None).unwrap();
         let mut held: Vec<UnixStream> = (0..MAX_CONNS + 6).map(|_| UnixStream::connect(&path).unwrap()).collect();
         let mut closed = 0;
         for c in held.iter_mut() {
@@ -662,7 +701,7 @@ mod tests {
         let port = upstream.local_addr().unwrap().port();
         upstream.set_nonblocking(true).unwrap();
         let (_d, path) = socket_path("pipe");
-        let proxy = Proxy::start(&path, vec![Destination::parse(&format!("127.0.0.1:{port}")).unwrap()], None, None).unwrap();
+        let proxy = Proxy::start(&path, vec![Destination::parse(&format!("127.0.0.1:{port}")).unwrap()], None, None, None).unwrap();
         let mut c = UnixStream::connect(&path).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let one = format!("GET http://127.0.0.1:{port}/a HTTP/1.1\r\n\r\n");

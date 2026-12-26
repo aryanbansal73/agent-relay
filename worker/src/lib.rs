@@ -24,6 +24,7 @@ pub mod memory_forward;
 pub mod redact;
 pub mod renew;
 pub mod sandbox;
+pub mod session;
 pub mod steering;
 pub mod supervisor;
 pub mod tls;

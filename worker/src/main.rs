@@ -15,6 +15,9 @@ fn usage() -> ExitCode {
            login      --config FILE --adapter claude-code|codex [--device]\n\
                                       sign this machine in to your plan with the provider's own CLI\n\
            login      --config FILE --status   show this machine's sign-ins\n\
+           session    --spec FILE -- PROGRAM [ARGS]\n\
+                                      run one interactive agent CLI in the sandbox (Relay Code starts it)\n\
+           session    --check         say whether this machine can do that\n\
            sandbox-exec --spec FILE   run a SandboxSpec (JSON) and stream its output (debugging and tests)\n\
            local-agent                in-sandbox agent loop for the local model adapter"
     );
@@ -30,6 +33,7 @@ fn main() -> ExitCode {
     let code = match command {
         // Hidden: PID 1 inside the sandbox. Never invoked by people.
         "__sandbox-init" => relay_worker::sandbox::init_main(rest),
+        "session" => relay_worker::session::main(rest),
         "sandbox-exec" => relay_worker::sandbox::exec_main(rest),
         "local-agent" => relay_worker::local_agent::main(rest),
         "login" => relay_worker::login::main(rest),

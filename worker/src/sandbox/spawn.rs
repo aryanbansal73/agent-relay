@@ -163,8 +163,9 @@ pub(super) struct Launched {
     pub pid: libc::pid_t,
     pub pidfd: Option<OwnedFd>,
     pub lifeline: OwnedFd,
-    pub stdout: OwnedFd,
-    pub stderr: OwnedFd,
+    /// None when the program has the caller's own streams.
+    pub stdout: Option<OwnedFd>,
+    pub stderr: Option<OwnedFd>,
     pub cgroup_used: bool,
 }
 
@@ -236,7 +237,7 @@ unsafe fn child(c: &ChildFds, exe: &CString, argv: &[*const libc::c_char; 3]) ->
 
 /// Clone init into new namespaces, map ids, place it in `cgroup`, then send it the
 /// config built by `make_config(cgroup_used)` and wait for its setup report.
-pub(super) fn launch(init_exe: &Path, uid: u32, gid: u32, cgroup: Option<&Cgroup>, make_config: impl FnOnce(bool) -> InitConfig) -> Result<Launched, SandboxError> {
+pub(super) fn launch(init_exe: &Path, uid: u32, gid: u32, cgroup: Option<&Cgroup>, inherit: bool, make_config: impl FnOnce(bool) -> InitConfig) -> Result<Launched, SandboxError> {
     let exe = sys::cpath(init_exe)?;
     let arg1 = CString::new("__sandbox-init").unwrap();
     let argv: [*const libc::c_char; 3] = [exe.as_ptr(), arg1.as_ptr(), std::ptr::null()];
@@ -249,7 +250,12 @@ pub(super) fn launch(init_exe: &Path, uid: u32, gid: u32, cgroup: Option<&Cgroup
     let (err_r, err_w) = sys::pipe()?;
     let devnull: OwnedFd = fs::File::open("/dev/null")?.into();
     let hi = |fd: OwnedFd| sys::dup_above(&fd, 64);
-    let child_side = [hi(devnull)?, hi(out_w)?, hi(err_w)?, hi(spec_r)?, hi(report_w)?, hi(life_r)?, hi(sync_r)?];
+    let own = |fd: RawFd| -> io::Result<OwnedFd> {
+        // SAFETY: borrowed only for this call; our standard streams stay open.
+        sys::dup_above(&unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }, 64)
+    };
+    let [input, output, errors] = if inherit { [own(0)?, own(1)?, own(2)?] } else { [hi(devnull)?, hi(out_w)?, hi(err_w)?] };
+    let child_side = [input, output, errors, hi(spec_r)?, hi(report_w)?, hi(life_r)?, hi(sync_r)?];
     let raw = |i: usize| child_side[i].as_raw_fd();
     let fds = ChildFds {
         order: [(raw(0), 0), (raw(1), 1), (raw(2), 2), (raw(3), 3), (raw(4), 4), (raw(5), 5)],
@@ -298,7 +304,7 @@ pub(super) fn launch(init_exe: &Path, uid: u32, gid: u32, cgroup: Option<&Cgroup
         Ok(cgroup_used)
     })();
     match result {
-        Ok(cgroup_used) => Ok(Launched { pid, pidfd, lifeline: life_w, stdout: out_r, stderr: err_r, cgroup_used }),
+        Ok(cgroup_used) => Ok(Launched { pid, pidfd, lifeline: life_w, stdout: (!inherit).then_some(out_r), stderr: (!inherit).then_some(err_r), cgroup_used }),
         Err(e) => {
             kill_and_reap(pid);
             Err(e)

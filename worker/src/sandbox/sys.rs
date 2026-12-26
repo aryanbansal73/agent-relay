@@ -37,8 +37,7 @@ pub(crate) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// Duplicate `fd` to a close-on-exec descriptor numbered at least `min`.
-pub(crate) fn dup_above(fd: &OwnedFd, min: RawFd) -> io::Result<OwnedFd> {
-    use std::os::fd::AsRawFd;
+pub(crate) fn dup_above(fd: &impl std::os::fd::AsRawFd, min: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new descriptor we own.
     let n = cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min) })?;
     // SAFETY: n is a fresh descriptor returned by fcntl.

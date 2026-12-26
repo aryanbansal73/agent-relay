@@ -73,6 +73,14 @@ impl std::fmt::Display for Destination {
 
 /// A plain-HTTP name inside the sandbox that the egress proxy serves itself: it checks the
 /// agent's placeholder sign-in, swaps in the real one and forwards over TLS to one fixed host.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrokerHeader {
+    #[default]
+    Authorization,
+    XApiKey,
+}
+
 #[derive(Clone)]
 pub struct Broker {
     /// Virtual host the agent's base URL names, e.g. "anthropic.broker.relay".
@@ -83,6 +91,8 @@ pub struct Broker {
     pub placeholder: String,
     /// `Authorization` value sent upstream.
     pub secret: String,
+    /// The one header that carries both.
+    pub header: BrokerHeader,
     /// Trust anchors for the upstream. None = the public web roots (webpki-roots); tests set a test CA.
     pub trust: Option<std::sync::Arc<rustls::RootCertStore>>,
 }
@@ -124,6 +134,18 @@ pub struct Limits {
     pub open_files: Option<u64>,
 }
 
+/// What a long interactive session needs beyond a one-shot job (see session.rs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SessionMounts {
+    /// Read-write binds, (host path, path inside). `ro_binds` below one of these stay read-only,
+    /// which is how a file inside a writable folder is protected. On macOS both paths are the same.
+    pub rw_binds: Vec<(PathBuf, PathBuf)>,
+    /// The program gets the caller's stdin, stdout and stderr themselves instead of pipes.
+    pub inherit_stdio: bool,
+    /// Unix socket asked about every destination that is not on the list (see proxy.rs).
+    pub ask: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SandboxSpec {
     /// Host directory mounted read-write at /work.
@@ -152,6 +174,9 @@ pub struct SandboxSpec {
     pub host_gid: Option<u32>,
     /// Binary that runs as PID 1 inside (`relay-worker __sandbox-init`). None = current_exe.
     pub init_exe: Option<PathBuf>,
+    /// Set for an interactive session; None for a job.
+    #[serde(default)]
+    pub session: Option<SessionMounts>,
 }
 
 #[derive(Debug)]
