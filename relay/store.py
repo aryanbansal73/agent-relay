@@ -250,7 +250,8 @@ class Store:
             if why:
                 return {"worker_id": None, "adapter": None, "reason": why}
         fleet, notes = self._fleet_for(db, task, claimant)
-        plan = routing.plan(task, fleet, self._limits(db), self._now(), profiles.load(db),
+        limits = accounts.task_limits(db, task_id, self._limits(db), self._now())
+        plan = routing.plan(task, fleet, limits, self._now(), profiles.load(db),
                             accounts.load(db, self._now(), task_id))
         if plan["worker_id"] is None:
             return dict(plan, reason=plan["reason"] + " In the pool: " + "; ".join(notes) + ".") if notes else plan

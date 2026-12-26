@@ -80,7 +80,7 @@ def test_recent_use_breaks_a_tie_and_is_forgotten_after_the_window(hub):
     assert hub.accounts()["plan-one/claude-code"]["tokens_5h"] == 0
 
 
-def test_a_limit_holds_the_account_on_every_machine_and_moves_policy_tasks(hub):
+def test_a_limit_holds_the_account_on_every_machine_and_its_task_waits_for_the_reset(hub):
     for worker_id, alias in (("m1", "plan-one"), ("m2", "plan-one"), ("m3", "plan-two")):
         hub.beat(worker_id, alias)
     hub.policy()
@@ -89,16 +89,22 @@ def test_a_limit_holds_the_account_on_every_machine_and_moves_policy_tasks(hub):
     lease = hub.take("m1")
     reset = iso(hub.clock() + 7200)
     assert hub.fail(lease, "rate_limited", resets_at=reset).status_code == 200
-    moved = hub.plan(task["task_id"])
-    # Not to m2, which is on the same plan. The standing policy covers the new pair, so nobody is asked.
-    assert (moved["status"], where(moved)[0]) == ("queued", "m3")
+    waits = hub.plan(task["task_id"])
+    # Not to m2, which is on the same plan, and not to m3: a second account would get around the limit.
+    assert where(waits)[0] is None and "rate limited until" in waits["plan"]["reason"]
     seen = hub.accounts()
     assert (seen["plan-one/claude-code"]["state"], seen["plan-one/claude-code"]["until"]) == ("limited", reset)
     assert seen["plan-one/claude-code"]["machines"] == ["m1", "m2"] and seen["plan-two/claude-code"]["state"] == "ok"
-    assert hub.take("m3")["task_id"] == task["task_id"]
+    assert hub.take("m3") is None
+    fresh = hub.submit(AUTO, "b")  # new work may still use the account that has room
+    assert where(fresh)[0] == "m3" and hub.take("m3")["task_id"] == fresh["task_id"]
+    hub.clock.now += 7201
+    for worker_id, alias in (("m1", "plan-one"), ("m3", "plan-two")):
+        hub.beat(worker_id, alias)
+    assert where(hub.plan(task["task_id"]))[0] == "m1" and hub.take("m1")["task_id"] == task["task_id"]
 
 
-def test_waiting_tasks_leave_a_limited_account_but_a_hand_approved_plan_waits(hub):
+def test_waiting_tasks_leave_a_limited_account_only_for_another_provider(hub):
     hub.beat("m1", "plan-one")
     hub.policy()
     auto = hub.submit(AUTO, "auto")
@@ -106,7 +112,10 @@ def test_waiting_tasks_leave_a_limited_account_but_a_hand_approved_plan_waits(hu
     hub.beat("m2", "plan-two")
     hub.beat("m1", "plan-one", state={"claude-code": "rate_limited"},
              **{"claude-code": {"source": "adapter_observed", "resets_at": iso(hub.clock() + 600)}})
-    assert where(hub.plan(auto["task_id"]))[0] == "m2"
+    assert where(hub.plan(auto["task_id"]))[0] == "m1"  # m2 is a second account with the same provider
+    assert hub.take("m1") is None and hub.take("m2") is None
+    hub.beat("m3", "chatgpt-plan", adapters=("codex",))
+    assert where(hub.plan(auto["task_id"])) == ("m3", "codex")
     assert (hub.plan(byhand["task_id"])["status"], where(hub.plan(byhand["task_id"]))[0]) == ("queued", "m1")
     assert hub.claim("m1").json() is None
     hub.clock.now += 601

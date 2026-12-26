@@ -6,8 +6,9 @@ provider. API keys keep their per-machine limits.
 
 The hub cannot read a plan's remaining allowance or a provider's intentions. It counts what it sent
 and reacts to what came back: a limit pauses the account everywhere and slows it for a day, and a
-suspension stops all of that person's accounts with the provider until they resume it by hand. It
-never moves that work to another account with the same provider, which would get around the ban.
+suspension stops all of that person's accounts with the provider until they resume it by hand. Work
+held back by either never moves to another account with the same provider: that would get around the
+limit or the ban. It waits, or goes to another provider.
 """
 import json
 import re
@@ -26,6 +27,9 @@ def ensure(db):
     db.execute("""CREATE TABLE IF NOT EXISTS account_stops (
         owner_id TEXT NOT NULL, adapter TEXT NOT NULL, account_alias TEXT NOT NULL, at REAL NOT NULL,
         PRIMARY KEY (owner_id, adapter))""")
+    # A task that met a full account. It stays with that account wherever it is planned again.
+    db.execute("""CREATE TABLE IF NOT EXISTS account_stays (
+        task_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, adapter TEXT NOT NULL, account_alias TEXT NOT NULL)""")
 
 
 def is_subscription(entry):
@@ -66,6 +70,26 @@ def shared_limits(db, rows, now):
             out.append({"worker_id": worker_id, "adapter": adapter, "until": hit["until"],
                         "reason": f"same subscription as {hit['worker_id']}: {hit['reason']}"})
     return out
+
+
+def task_limits(db, task_id, limits, now):
+    """`limits`, plus the owner's other accounts with a provider whose plan was full for this task."""
+    known = index(db)
+    if not task_id or not known:
+        return limits
+    row = db.execute("SELECT plan, worker_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    pair = (row["worker_id"], json.loads(row["plan"]).get("adapter")) if row and row["worker_id"] else None
+    if pair in known and any((r["worker_id"], r["adapter"]) == pair and r["until"] > now and "rate_limited" in r["reason"]
+                             for r in limits):
+        db.execute("DELETE FROM account_stays WHERE task_id = ?", (task_id,))
+        db.execute("INSERT INTO account_stays VALUES (?, ?, ?, ?)", (task_id, *known[pair]))
+    row = db.execute("SELECT owner_id, adapter, account_alias FROM account_stays WHERE task_id = ?", (task_id,)).fetchone()
+    if row is None:
+        return limits
+    stays = (row["owner_id"], row["adapter"], row["account_alias"])
+    return limits + [{"worker_id": worker_id, "adapter": adapter, "until": now + routing.STOPPED,
+                      "reason": f"this task waits for the subscription {stays[2]}"}
+                     for (worker_id, adapter), account in known.items() if account[:2] == stays[:2] and account != stays]
 
 
 def _slow(db, account, now):
@@ -152,7 +176,7 @@ def resume(store, db, member_id, adapter):
 
 
 def move_waiting(store, db):
-    """Tasks that have not started leave an account that is held back, when another one can take them.
+    """Tasks that have not started leave an account that is held back, when another provider can take them.
 
     A plan someone approved by hand stays where it is and starts after the reset: moving it would
     throw that approval away. Tasks under a standing policy move and stay approved if it covers the new pair.
