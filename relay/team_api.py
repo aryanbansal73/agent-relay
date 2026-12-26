@@ -96,7 +96,7 @@ class Read(Body):
     up_to: int = Field(ge=0, le=2**62)
 
 
-def install_team(app, dash, store, hub, owner):
+def install_team(app, dash, store, hub, owner, forget_sessions):
     me = lambda request: request.state.member  # noqa: E731
     push_kinds = {"handoff", "mention", "review_requested", "accepted", "changes"}
 
@@ -165,13 +165,14 @@ def install_team(app, dash, store, hub, owner):
         return person(change(lambda db: team.update_member(store, db, me(request), member_id, **given)))
 
     @app.delete("/v1/team/members/{member_id}", dependencies=owner)
-    def remove_member(member_id: str, request: Request):
+    def remove_member(member_id: str, request: Request, stop_sessions: bool = False):
         with dash.read() as db:
             devices = [r["worker_id"] for r in db.execute("SELECT worker_id FROM pool WHERE owner_id = ?", (member_id,))]
         change(lambda db: team.remove_member(store, db, me(request), member_id))
         dash.sessions.forget_member(member_id)
         for worker_id in devices:
             revoke_device(worker_id)
+        forget_sessions(me(request), member_id, stop_sessions)
         return {"removed": member_id}
 
     def revoke_device(worker_id):

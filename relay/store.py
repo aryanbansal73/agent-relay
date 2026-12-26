@@ -8,7 +8,7 @@ from threading import Lock
 from time import time
 from uuid import uuid4
 
-from . import accounts, budgets, control, db as dbs, effort, modes, pipelines, policies, profiles, reconcile, routing, steering, team
+from . import accounts, budgets, control, db as dbs, effort, modes, pipelines, policies, profiles, reconcile, routing, steering, team, team_sessions
 
 LEASE_SECONDS = 60
 SCHEMA_VERSION = 4
@@ -170,6 +170,7 @@ class Store:
             profiles.ensure(db)
             team.ensure(db, self._now())
             accounts.ensure(db)
+            team_sessions.ensure(db)
             db.execute("CREATE TABLE IF NOT EXISTS effort_rungs (task_id TEXT PRIMARY KEY, rung INTEGER NOT NULL)")
 
     def close(self):
