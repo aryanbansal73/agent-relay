@@ -173,6 +173,9 @@ def main():
     reconcile.add_argument("digest", nargs="?")
     reconcile.add_argument("resolution", nargs="?", choices=("retry", "fail"))
     commands.add_parser("worker-token").add_argument("worker_id")
+    acp_parser = commands.add_parser("acp", help="speak the Agent Client Protocol, so a chat app can use the hub as an agent")
+    acp_parser.add_argument("--connect", type=Path, metavar="FOLDER",
+                            help="write FOLDER/agent-relay.json, which tells the app there how to start this, and exit")
     commands.add_parser("limits")
     clear = commands.add_parser("clear-limits")
     clear.add_argument("--worker-id")
@@ -304,10 +307,18 @@ def main():
             parser.error("worker_id must be a slug")
         print(worker_token_for((state / "worker").read_text(), args.worker_id))
         return
+    if args.command == "acp" and args.connect:
+        from . import acp
+        print(f"Wrote {acp.connect(args.connect, state, args.port)}. Restart the app to see Agent Relay among its agents.")
+        return
     role = "worker" if args.command == "work" else "owner"
     token = owner_token.read(state) if role == "owner" else (state / role).read_text()
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}", trust_env=False,
                       headers={"Authorization": f"Bearer {token}"}) as client:
+        if args.command == "acp":
+            from . import acp
+            acp.run(client, args.port)
+            return
         if args.command == "work":
             result = run_once(client)
         else:
