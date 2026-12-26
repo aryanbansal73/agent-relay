@@ -37,6 +37,10 @@ impl Running {
     pub fn interrupt(&self) {
         self.signal(libc::SIGINT);
     }
+    /// Ask the program to stop (SIGTERM to its process group).
+    pub fn terminate(&self) {
+        self.signal(libc::SIGTERM);
+    }
     /// Kill every process in the sandbox (kills PID 1; the kernel reaps the namespace).
     pub fn kill(&self) {
         self.signal(libc::SIGKILL);
@@ -157,6 +161,7 @@ pub fn probe_with(init_exe: &Path) -> Result<(), SandboxError> {
         host_gid: ids.map(|i| i.1),
         init_exe: Some(init_exe.to_path_buf()),
         broker: None,
+        session: None,
     };
     let result = (|| {
         let mut job = spawn(&spec)?;
@@ -199,6 +204,7 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
         None => std::env::current_exe()?,
     };
     let mut inner = spec.clone();
+    let inherit = spec.session.as_ref().is_some_and(|x| x.inherit_stdio);
     inner.work_dir = canonical(&spec.work_dir, "work_dir")?;
     inner.job_dir = canonical(&spec.job_dir, "job_dir")?;
     inner.home_dir = spec.home_dir.as_deref().map(|h| canonical(h, "home_dir")).transpose()?;
@@ -212,13 +218,13 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
     let runtime = spawner::RuntimeDir::create(owner)?;
     let proxy = match &spec.egress {
         Egress::None => None,
-        Egress::Allow(list) => Some(proxy::Proxy::start(&runtime.socket(), list.clone(), owner, spec.broker.clone())?),
+        Egress::Allow(list) => Some(proxy::Proxy::start(&runtime.socket(), list.clone(), owner, spec.broker.clone(), spec.session.as_ref().and_then(|x| x.ask.clone()))?),
     };
     let cgroup = spec.limits.max_procs.and_then(spawner::Cgroup::try_create);
     let mut names = Vec::new();
     let root = runtime.root();
     let proxy_socket = proxy.as_ref().map(|_| runtime.socket());
-    let launched = spawner::launch(&init_exe, uid, gid, cgroup.as_ref(), |cgroup_used| {
+    let launched = spawner::launch(&init_exe, uid, gid, cgroup.as_ref(), inherit, |cgroup_used| {
         let (rlimits, n) = plan_limits(&spec.limits, cgroup_used, uid);
         names = n;
         init::InitConfig { spec: inner, root, proxy_socket, rlimits }
@@ -228,8 +234,8 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
         pidfd: launched.pidfd,
         reaped: AtomicBool::new(false),
         status: None,
-        stdout: Some(launched.stdout.into()),
-        stderr: Some(launched.stderr.into()),
+        stdout: launched.stdout.map(Into::into),
+        stderr: launched.stderr.map(Into::into),
         limits: EnforcedLimits { mechanisms: names },
         lifeline: Some(launched.lifeline),
         proxy,

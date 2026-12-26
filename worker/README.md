@@ -41,6 +41,7 @@ Adapter state that must outlive one run, such as a rate limit until its reset or
 | `serve --config FILE` | Heartbeat every 10 seconds and run leases up to `slots` at a time. SIGINT or SIGTERM stops new claims and waits for running jobs. |
 | `enroll --config FILE --code CODE --hub-fingerprint sha256:HEX` | Pair with a hub over TLS. Options: `--wait-seconds N` (default 600), `--force` (set an existing identity aside), `--resume` (keep waiting for a pending enrollment, no `--code`). |
 | `local-agent` | The in-sandbox agent loop for `kind: local`. Not for direct use. |
+| `session --spec FILE -- PROGRAM` | Run one interactive agent CLI in the sandbox. Relay Code uses it for linked work ([docs](../docs/linked-sessions.md)). |
 | `sandbox-exec --spec FILE` | Run a sandbox spec directly, for debugging the sandbox. |
 
 When `sandbox::probe()` fails, the worker reports `sandbox: none` and does not claim anything.
