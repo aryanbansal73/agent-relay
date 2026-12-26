@@ -163,6 +163,8 @@ Tasks can also start from a GitHub label, a pull request comment or a schedule, 
 | [SQLite or PostgreSQL](docs/database.md) | Move the hub's data to PostgreSQL, and back |
 | [Many machines on subscriptions](docs/subscriptions.md) | How the hub balances plans, waits out limits and reacts to suspensions |
 | [Working as a team](docs/team.md) | Members and roles, shared machines, the board, shared context and budgets |
+| [Team sessions](docs/team-sessions.md) | Sharing a Relay Code machine for live sessions, and how each request is checked |
+| [Put the team hub on a server](docs/team-hub-server.md) | HTTPS, PostgreSQL, backups |
 | [Effort routing](docs/effort-routing.md) | How Auto classifies a task, picks the agent and effort, and climbs the effort ladder on failure |
 | [Dashboard and phone approvals](docs/dashboard.md) | The console layout, shortcuts, browser login, passkeys, approval requests and notifier channels |
 | [Security model](docs/security.md) | Device pairing, credentials, network boundaries and incident response |
