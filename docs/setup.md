@@ -242,3 +242,26 @@ Start with `python -m relay doctor` on the machine in question. It prints one li
 | `probe` says `sandbox: none` | User namespaces are blocked. See step 6 |
 
 Run the tests with `python -m pytest -q` and `cargo test --manifest-path worker/Cargo.toml`.
+
+## Use the hub from a chat app (ACP)
+
+`python -m relay acp` makes the hub an agent for any app that speaks the
+[Agent Client Protocol](https://agentclientprotocol.com). For Relay Code, run this once on the computer
+the hub runs on, then restart the app:
+
+```sh
+python -m relay --state STATE acp --connect ~/.relay-code
+```
+
+It writes `agent-relay.json`, which holds the command to start the agent and never the owner token. In the
+app, pick "Agent Relay" as the agent. Each message then becomes one task:
+
+- The plan (agent, machine, project, access, limits) is asked in the chat. Nothing runs before you approve
+  it there, on the dashboard or on your phone. The app's own "full access" mode does not answer this question.
+- The run starts from the chat's folder as it is, with uncommitted files that Git does not ignore, and works
+  on a copy in the sandbox. A finished patch is applied to the folder, whole or not at all.
+- Closing the app stops the run it was waiting for.
+- Every message is a new run. The agent gets a short note about the previous message, not the whole chat.
+
+Limits: 2000 characters per message, no images, and the worker must run on the same computer as the chat's
+folder, because its uncommitted state exists only there.
