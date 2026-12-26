@@ -132,6 +132,18 @@ app shows them as separate spaces: "Personal" and each team.
 - The routing order in section 9 applies within the space a request belongs to.
   A team session never falls back to a personal account.
 
+### Where the team hub runs
+
+- **Now, for testing:** on Aryan's Mac, as a second hub separate from the live
+  one. It gets its own state folder, port and database, and listens on
+  127.0.0.1 only. Two or three local test nodes play A, B and C, so nothing is
+  opened to the network.
+- **Later:** a small always-on server, such as a Linux VM, with PostgreSQL,
+  TLS and backups. Team members reach it over Tailscale, or over the internet
+  behind TLS. Moving to it is the existing `database to-postgres` step plus
+  re-pointing the nodes. Grants stay valid, because they are tied to node keys,
+  not addresses.
+
 ### Failure behaviour
 
 - **The team hub goes down:** running sessions keep going on their nodes. New team
@@ -377,8 +389,7 @@ three-node test: A↔B, and A→C where C must refuse a request from A's peers.
 ## 17. Open questions
 
 1. Answered: both personal direct links and team hubs (section 5a).
-2. Should a request inside a grant run on its own (the design's default), or
-   always ask the owner of the working node first?
+2. Answered: a request inside a grant runs right away. Escalations still ask.
 3. Should a session at "Edit and PR" push and open draft PRs without asking?
 4. Should results go back as a branch via GitHub, or as a git bundle to the
    asking node (the design's default)?
