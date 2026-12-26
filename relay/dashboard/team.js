@@ -255,7 +255,7 @@ async function projectView(name) {
 async function teamView() {
   await loadTeam();
   const leads = rank() >= 2, owns = rank() === 3;
-  const log = leads ? await api("GET", "/v1/team/audit?limit=100") : [];
+  const [log, shared] = await Promise.all([leads ? api("GET", "/v1/team/audit?limit=100") : [], api("GET", "/v1/team-sessions")]);
   const head = ["Person", "Role", "Daily budget", "Spent today", " "];
   const rows = people().map((m) => {
     const budget = money(m.daily_usd, `Daily budget for ${m.name}`);
@@ -271,7 +271,9 @@ async function teamView() {
         owns && m.member_id !== me().member_id ? el("button", { type: "button", class: "small", onclick: () => openSignInLink(m) }, "Sign-in link") : null, " ",
         leads && lower && m.member_id !== "owner" && m.member_id !== me().member_id ? saveButton("Remove", async () => {
           if (!window.confirm(`Remove ${m.name}? They are signed out, their machines are disconnected and their open tasks go back to the inbox.`)) throw new Error("cancelled");
-          return api("DELETE", `/v1/team/members/${m.member_id}`);
+          const running = shared.sessions.some((x) => x.handle === m.handle && RUNNING.includes(x.state));
+          const stop = running && window.confirm(`${m.name} has sessions running on shared machines. Stop them too? Cancel lets them finish.`);
+          return api("DELETE", `/v1/team/members/${m.member_id}${stop ? "?stop_sessions=true" : ""}`);
         }, "small danger") : null)];
   });
   return [
@@ -281,11 +283,46 @@ async function teamView() {
     leads && cache.team.invites.length ? card("Open invites", null, null, table(["For", "Role", "Projects", "Expires", " "], cache.team.invites.map((i) => [
       i.name, i.role, i.projects.length ? i.projects.map((x) => chip(x)) : "None yet", ago(i.expires),
       el("div", { class: "right" }, saveButton("Cancel", () => api("DELETE", `/v1/team/invites/${i.invite_id}`)))]))) : null,
+    ...sessionCards(shared, leads),
     leads ? card("Audit log", "Who changed what. Entries cannot be edited or deleted.", null, table(["When", "Who", "What", "On"], log.map((l) => [
       el("span", { title: stamp(l.at) }, ago(l.at)), nameOf(l.actor), l.action.replace(".", ": ").replace("_", " "),
       l.action.startsWith("task.") ? el("a", { class: "link mono", href: `#/task/${encodeURIComponent(l.target)}` }, short(l.target))
         : person(l.target) ? nameOf(l.target) : l.target]))) : null,
   ];
+}
+
+// Sessions: Relay Code machines that members connected and shared (docs/team-sessions.md)
+
+const RUNNING = ["queued", "working", "waiting"];
+function sessionCards(shared, leads) {
+  const connect = el("button", { type: "button", class: "small", onclick: openConnect }, "Connect Relay Code");
+  const machines = card("Machines for sessions", "What each one is shared for is set in Relay Code on that machine, by its owner.", connect,
+    table(["Machine", "Owner", "Shared for", " "], shared.machines.map((m) => [
+      el("span", {}, el("span", { class: "primary" }, m.name), " ", m.online ? chip("connected", "ok") : chip("off")), m.owner,
+      m.shares.length ? m.shares.map((s) => el("div", { class: "nowrap" }, `${s.project} · ${s.level} · up to ${s.max_sessions}`)) : "Not shared",
+      el("div", { class: "right" }, m.mine || leads ? saveButton("Disconnect", async () => {
+        if (!window.confirm(`Disconnect ${m.name}? The team can start nothing new on it.`)) throw new Error("cancelled");
+        const stop = shared.sessions.some((x) => x.machine_id === m.machine_id && RUNNING.includes(x.state))
+          && window.confirm("Stop the team sessions running on it too? Cancel lets them finish.");
+        return api("DELETE", `/v1/team-sessions/machines/${m.machine_id}${stop ? "?stop=true" : ""}`);
+      }, "small danger") : null)])));
+  const sessions = card("Sessions", "In the projects you can see. Open one from your own Relay Code to watch it.", null,
+    table(["Session", "Project", "Person", "Machine", "State", " "], shared.sessions.slice(0, 50).map((s) => [
+      [el("div", { class: "primary" }, s.title), el("div", { class: "secondary" }, ago(s.started))], s.project, s.person, s.machine, status(s.state),
+      el("div", { class: "right" }, RUNNING.includes(s.state) && (maintains(s.project) || (s.mine && rank() >= 1))
+        ? saveButton("Stop", () => api("POST", `/v1/team-sessions/machines/${s.machine_id}/sessions/${encodeURIComponent(s.thread_id)}/stop`)) : null)]),
+    null, "No sessions yet"));
+  return shared.machines.length ? [machines, sessions] : [machines];
+}
+async function openConnect() {
+  try {
+    const { code } = await api("POST", "/v1/team-sessions/codes");
+    drawer("Connect Relay Code", [
+      el("p", {}, "In Relay Code, open Settings, then Teams, choose Join a team, and enter both. The code works once, for 10 minutes, and connects that machine as yours."),
+      labelled("Address of this hub", el("input", { type: "text", readonly: true, value: window.location.origin })), localOnly(window.location.origin),
+      labelled("Code", el("input", { type: "text", readonly: true, class: "mono", value: code })),
+      el("p", { class: "muted" }, "Connecting shares nothing. You choose there what the team may use.")]);
+  } catch (e) { say(e.message, "bad"); }
 }
 
 function linkBox(url) {

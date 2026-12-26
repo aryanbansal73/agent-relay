@@ -31,6 +31,8 @@ from .routing_api import install_fleet, install_routing
 from .operator_api import install_operator
 from .steering import install_steering
 from .team_api import install_team
+from .team_sessions import Signer
+from .team_sessions_api import install_team_sessions
 from . import pipelines
 from .dashboard_api import Dashboard
 from .traces import Traces, install_traces
@@ -136,6 +138,7 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
             yield
         finally:
             live.close()
+            app.state.switchboard.close()
             triggers.close()
             if exporter:
                 exporter.close()
@@ -179,7 +182,9 @@ def create_app(path, owner_token: str, worker_token: str, *, clock=None, ca_dir=
     app.state.hub = hub
     issue_token = install_memory(app, store, memory, owner, key=hub.memory_key)
     install_devices(app, hub, owner)
-    install_team(app, dash, store, hub, owner)
+    forget_sessions = install_team_sessions(app, dash, store, owner, Signer(Path(path).parent / "session-signing.pem"),
+                                            store.max_project_usd_per_day)
+    install_team(app, dash, store, hub, owner, forget_sessions)
     install_operator(app, store, owner)
     install_routing(app, store, owner)
     install_fleet(app, store, owner)
