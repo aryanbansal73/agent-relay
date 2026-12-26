@@ -11,6 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_relay-worker");
+/// The caller's own PATH may start with a folder the sandbox cannot read, such as a Homebrew one.
+const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 struct Place {
     _tmp: tempfile::TempDir,
@@ -54,7 +56,7 @@ fn spec(p: &Place, extra: Value) -> PathBuf {
 
 fn start(file: &Path, code: &str) -> Child {
     Command::new(WORKER).arg("session").arg("--spec").arg(file).args(["--", "python3", "-u", "-c", code])
-        .env("PASSED_ON", "yes").env("GITHUB_TOKEN", "secret")
+        .env("PATH", SYSTEM_PATH).env("PASSED_ON", "yes").env("GITHUB_TOKEN", "secret")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
@@ -197,7 +199,7 @@ fn a_session_ends_when_the_program_that_started_it_dies() {
     // A shell in between stands for the caller; its own exit leaves the session without a parent.
     let mut caller = Command::new("sh").arg("-c")
         .arg(format!("{WORKER} session --spec {} -- python3 -c 'import time; time.sleep(60) #{marker}' </dev/null & sleep 1; echo started; sleep 60", file.display()))
-        .stdout(Stdio::piped()).spawn().unwrap();
+        .env("PATH", SYSTEM_PATH).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(caller.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let pids = marked(&marker);
