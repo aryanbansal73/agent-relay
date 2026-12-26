@@ -83,6 +83,62 @@ pairing stay.
 - The app talks only to the node it belongs to. That node forwards requests to
   other nodes and mirrors their events back.
 
+## 5a. Two ways to connect: direct links and a team hub
+
+Decision (Aryan, 26 Dec 2026): build both. Use them for personal work and for team work.
+
+| | Direct links (personal mesh) | Team hub (central) |
+| --- | --- | --- |
+| Who | Your own machines, or a few people who trust each other | An org: owners, maintainers, members, viewers ([team.md](../team.md)) |
+| Permissions come from | Signed grants between two nodes (section 7) | Team roles plus per-project rules, held by the hub; the hub issues the grants |
+| Path of a request | Node to node over Tailscale | Node to hub to node; the hub queues, routes and keeps the audit log |
+| Works when | The two nodes can reach each other | Any node can reach the hub; nodes may be behind NAT |
+| Typical use | A↔B on your Mac and desktop; A→C on a spare box | A shared fleet for a team's projects |
+
+One node can do both at once. It can be in your personal mesh and also joined to
+one or more team hubs. Every session records which one it came through, and the
+app shows them as separate spaces: "Personal" and each team.
+
+### How team permissions map to grants
+
+- A team hub is a node with no workers of its own, unless you give it some. It
+  holds the team roster, the projects, the machines shared with the team, and the
+  team's policies.
+- When a member shares a machine with a team, the machine gives the hub a grant
+  whose subject is the team, not one person. The trust level, projects, accounts
+  and budget are the most the team may use.
+- The hub then hands out narrower **delegated grants** by role:
+  - **viewer:** sees sessions, starts nothing
+  - **member:** starts Read and Edit sessions on projects they belong to
+  - **maintainer:** may also allow Edit and PR, set budgets, and approve escalations
+  - **owner:** manages roles and policies
+- Every delegated grant is signed by the hub and traces back to the machine's own
+  grant. The machine checks the whole chain, so the hub can never give out more
+  than the machine allowed.
+- Restricted projects keep today's rules: access by name, a maintainer's passkey
+  to approve, and optionally two people.
+- Directional rules work the same way inside a team. Example: the team's CI box C
+  accepts work from members, but its own sessions may not ask anyone else
+  (`redelegate: false`, no outgoing grants).
+
+### Personal and team accounts
+
+- **Personal work** may use your own consumer plans, but only on your own
+  machines (section 11).
+- **Team work** runs only on accounts the machine's owner has marked as team
+  accounts: Team or Enterprise seats, or API keys. A consumer Claude or ChatGPT
+  login stays personal, and the hub refuses to use it for anyone else's session,
+  as it does today.
+- The routing order in section 9 applies within the space a request belongs to.
+  A team session never falls back to a personal account.
+
+### Failure behaviour
+
+- **The team hub goes down:** running sessions keep going on their nodes. New team
+  sessions wait in each node's outbox. Personal direct links are not affected.
+- **A direct peer goes down:** follow-ups wait, or the thread can be forked to
+  another node (section 8.3).
+
 ## 6. Identity and pairing
 
 - **Node key:** an Ed25519 key pair made at install and stored in the Keychain
@@ -310,7 +366,9 @@ append-only audit log on both nodes.
    and results as git bundles with Apply and Open PR.
 5. **Routing and app.** Auto routing, a machines view, usage bars, and choices
    when an account is at its limit.
-6. **Hardening.** Budgets, replay protection tests, chaos tests (a node goes
+6. **Team hub.** Hub-issued delegated grants by role, team spaces in the app,
+   team accounts only for team work, and an outbox while the hub is down.
+7. **Hardening.** Budgets, replay protection tests, chaos tests (a node goes
    offline mid-session), and the terms check for grants across owners.
 
 Each phase ends with end-to-end tests on two local nodes. Phase 4 also gets a
@@ -318,8 +376,7 @@ three-node test: A↔B, and A→C where C must refuse a request from A's peers.
 
 ## 17. Open questions
 
-1. Are all the nodes yours, or will some belong to other people? This decides
-   whether consumer plans are allowed on every grant.
+1. Answered: both personal direct links and team hubs (section 5a).
 2. Should a request inside a grant run on its own (the design's default), or
    always ask the owner of the working node first?
 3. Should a session at "Edit and PR" push and open draft PRs without asking?
