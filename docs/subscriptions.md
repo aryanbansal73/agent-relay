@@ -23,9 +23,9 @@ A subscription runs at most 3 tasks at once over all its machines. Token counts 
 | Sign-in failed | Holds that machine's agent until you fix its token |
 | Account suspended or disabled | Stops all your accounts with that provider, notifies you, and waits for you to press **Resume** on the Agents page |
 
-Tasks in autonomous mode under a [standing policy](operator-protocol.md) move to another allowed subscription by themselves, or wait for the reset and then continue. A plan you approved by hand names one machine, so it waits there. If its run had already started when the limit came, the new plan asks for your approval again.
+Tasks in autonomous mode under a [standing policy](operator-protocol.md) move to another allowed provider by themselves, or wait for the reset and then continue. They do not move to a second account with the same provider, also when it has room. A plan you approved by hand names one machine, so it waits there. If its run had already started when the limit came, the new plan asks for your approval again.
 
-After a suspension, work does not move to a second account with the same provider. Anthropic's [usage policy](https://www.anthropic.com/legal/aup) rules out using another account to get around a ban. Another provider's accounts keep working.
+After a suspension, too, work does not move to a second account with the same provider. Anthropic's [usage policy](https://www.anthropic.com/legal/aup) rules out using another account to get around a ban. Another provider's accounts keep working.
 
 ## Codex on macOS
 
