@@ -665,6 +665,7 @@ impl Worker {
                 upstream: crate::sandbox::Destination::parse(adapters::claude::BROKER_UPSTREAM).expect("static destination"),
                 placeholder: format!("Bearer relay-placeholder-{}", util::random_hex(16)),
                 secret: format!("Bearer {secret}"),
+                header: Default::default(),
                 trust: None,
             }),
             _ => None,
@@ -756,6 +757,7 @@ impl Worker {
             host_uid: uid,
             host_gid: gid,
             init_exe: None,
+            session: None,
             broker,
         };
         let login = credential.filter(|(name, _)| name == adapters::codex::LOGIN_ENV).map(|(_, text)| text);
@@ -1223,6 +1225,7 @@ impl Worker {
             host_uid: uid,
             host_gid: gid,
             init_exe: None,
+            session: None,
             broker: None,
         }
     }

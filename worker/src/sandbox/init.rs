@@ -130,9 +130,11 @@ fn setup(cfg: &InitConfig) -> R<Option<TcpListener>> {
     }
     bind(&spec.work_dir, &root.join("work"), false)?;
     bind(&spec.job_dir, &root.join("job"), true)?;
-    let mut binds: Vec<&(PathBuf, PathBuf)> = spec.ro_binds.iter().collect();
-    binds.sort_by_key(|(_, inside)| inside.components().count());
-    for (host, inside) in binds {
+    let writable = spec.session.iter().flat_map(|s| s.rw_binds.iter()).map(|b| (b, false));
+    let mut binds: Vec<(&(PathBuf, PathBuf), bool)> = writable.chain(spec.ro_binds.iter().map(|b| (b, true))).collect();
+    // Outer paths first, so that a read-only file inside a writable folder is mounted over it.
+    binds.sort_by_key(|((_, inside), ro)| (inside.components().count(), *ro));
+    for ((host, inside), ro) in binds {
         let Ok(meta) = fs::metadata(host) else { continue }; // missing host paths are skipped
         let target = inside_path(root, inside)?;
         if meta.is_dir() {
@@ -143,7 +145,7 @@ fn setup(cfg: &InitConfig) -> R<Option<TcpListener>> {
                 ctx(File::create(&target), || format!("create mount point {}", inside.display()))?;
             }
         }
-        bind(host, &target, true)?;
+        bind(host, &target, ro)?;
     }
     let init_target = root.join(".relay/init");
     ctx(File::create(&init_target), || "create /.relay/init".into())?;

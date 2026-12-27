@@ -160,8 +160,9 @@ fn sb_str(s: &str) -> String {
 }
 
 /// The profile for one job. `read` and `write` are canonical host paths; `proxy_port`
-/// is the only network destination when Some.
-pub(crate) fn profile(read: &[PathBuf], write: &[PathBuf], proxy_port: Option<u16>) -> String {
+/// is the only network destination when Some. `protect` stays unwritable, also inside `write`:
+/// Seatbelt applies the last rule that matches.
+pub(crate) fn profile(read: &[PathBuf], write: &[PathBuf], proxy_port: Option<u16>, protect: &[PathBuf]) -> String {
     let mut p = String::from("(version 1)\n(deny default)\n");
     p.push_str("(allow process-exec)\n(allow process-fork)\n(allow signal (target same-sandbox))\n");
     p.push_str("(allow sysctl-read)\n(allow file-read-metadata)\n(allow ipc-posix-shm-read-data)\n");
@@ -192,7 +193,19 @@ pub(crate) fn profile(read: &[PathBuf], write: &[PathBuf], proxy_port: Option<u1
     for w in write {
         p.push_str(&format!("  (subpath {})\n", sb_str(&w.to_string_lossy())));
     }
-    p.push_str(")\n(allow file-ioctl (literal \"/dev/null\"))\n");
+    p.push_str(")\n");
+    if !protect.is_empty() {
+        p.push_str("(deny file-write*\n");
+        for x in protect {
+            p.push_str(&format!("  (subpath {})\n", sb_str(&x.to_string_lossy())));
+            // A parent may not be renamed or removed either, or a copy could take its place.
+            for parent in x.ancestors().skip(1).filter(|a| write.iter().any(|w| a.starts_with(w))) {
+                p.push_str(&format!("  (literal {})\n", sb_str(&parent.to_string_lossy())));
+            }
+        }
+        p.push_str(")\n");
+    }
+    p.push_str("(allow file-ioctl (literal \"/dev/null\"))\n");
     // Test runners (and pytest plugins) bind loopback ports. Binding and accepting on loopback is
     // allowed; connecting out is not, so other services on this Mac stay unreachable.
     p.push_str("(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n");
@@ -344,6 +357,10 @@ impl Running {
     pub fn interrupt(&self) {
         self.signal(libc::SIGINT);
     }
+    /// Ask the program to stop (SIGTERM to its process group).
+    pub fn terminate(&self) {
+        self.signal(libc::SIGTERM);
+    }
     pub fn kill(&self) {
         self.signal(libc::SIGKILL);
         self.tracker.kill_all(self.pgid);
@@ -425,6 +442,7 @@ pub fn probe_with(init_exe: &Path) -> Result<(), SandboxError> {
         host_gid: None,
         init_exe: Some(init_exe.to_path_buf()),
         broker: None,
+        session: None,
     };
     let mut job = spawn(&spec)?;
     match job.wait_timeout(Duration::from_secs(20))? {
@@ -478,6 +496,15 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
         read.push(host);
     }
     let mut write = vec![work.clone(), tmp.clone()];
+    let mut protect = vec![];
+    if let Some(session) = &spec.session {
+        // Paths are the same inside and outside, and the text the program gets is a person's: leave it alone.
+        maps.clear();
+        for (host, _) in &session.rw_binds {
+            write.push(canonical(host, "writable path")?);
+        }
+        protect = read.iter().filter(|r| write.iter().any(|w| r.starts_with(w) && *r != w)).cloned().collect();
+    }
     if let Some(h) = &home {
         write.push(h.clone());
     }
@@ -486,7 +513,7 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
         Egress::None => (None, None),
         Egress::Allow(list) => {
             let socket = runtime.path.join("proxy.sock");
-            let proxy = proxy::Proxy::start(&socket, list.clone(), None, spec.broker.clone())?;
+            let proxy = proxy::Proxy::start(&socket, list.clone(), None, spec.broker.clone(), spec.session.as_ref().and_then(|x| x.ask.clone()))?;
             (Some(proxy), Some(TcpFront::start(socket)?))
         }
     };
@@ -495,8 +522,14 @@ pub fn spawn(spec: &SandboxSpec) -> Result<Running, SandboxError> {
     rewrite_job_files(&job, &maps)?;
     let argv: Vec<String> = spec.argv.iter().map(|a| rewrite(a, &maps)).collect();
     let mut cmd = Command::new(SANDBOX_EXEC);
-    cmd.arg("-p").arg(profile(&read, &write, front.as_ref().map(|f| f.port))).arg("--").args(&argv);
+    cmd.arg("-p").arg(profile(&read, &write, front.as_ref().map(|f| f.port), &protect)).arg("--").args(&argv);
     cmd.env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if spec.session.as_ref().is_some_and(|x| x.inherit_stdio) {
+        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+    if spec.session.is_some() && !spec.env.iter().any(|(k, _)| k == "TMPDIR") {
+        cmd.env("TMPDIR", &tmp);
+    }
     let proxy_keys = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
     for (k, v) in &spec.env {
         let v = match (&proxy_url, proxy_keys.contains(&k.as_str())) {
