@@ -172,7 +172,8 @@ def test_every_route_is_listed_or_owner_only(hub):
     for method, path in guarded - set(access.ROUTES):
         for name in ("task_id", "policy_id", "project", "handoff_id", "member_id", "message_id"):
             path = path.replace("{" + name + "}", "x")
-        assert lead.request(method, path, json={}).status_code == 403, (method, path)
+        # 401: only a machine's own token opens it, and nobody's sign-in is one
+        assert lead.request(method, path, json={}).status_code in (401, 403), (method, path)
 
 
 def test_viewers_only_look(hub):

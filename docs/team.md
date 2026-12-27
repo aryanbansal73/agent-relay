@@ -8,7 +8,7 @@ Teammates need an address they can open. Put the hub behind HTTPS on a private n
 
     python -m relay serve --origin https://hub.example.ts.net --rp-id hub.example.ts.net
 
-The hub still listens on 127.0.0.1 only. It accepts requests for that one extra host name.
+The hub still listens on 127.0.0.1 only. It accepts requests for that one extra host name. [Put the team hub on a server](team-hub-server.md) has the whole setup.
 
 ## People
 
@@ -36,6 +36,10 @@ A project is private until you open it to the org. Standard work is visible to e
 - Work goes only to machines whose owner may see that project and data class.
 - Pulling a machine out plans the waiting tasks again. It can also stop the ones running.
 
+## Sessions
+
+Members can also connect their own Relay Code and share its machine for live sessions, with the same roles, projects and budgets. See [team sessions](team-sessions.md).
+
 ## Tasks
 
 A task moves through inbox, claimed, needs approval, approved, running, review and done. Creating a task claims it, unless you put it in the inbox.
@@ -56,6 +60,5 @@ A member's daily budget and a project's daily budget hold back the next task onc
 
 ## Not built yet
 
-- Postgres. The hub uses SQLite, which is enough for one hub process.
 - Google or GitHub sign-in. Sign-in is by passkey.
 - Team screens in the Android app. The app shows your own tasks and approvals, filtered by your access.

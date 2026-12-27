@@ -732,7 +732,8 @@ def start_attempt(db, attempt_id, task_id):
 
 def member_spend(db, member_id, now):
     """Reserved plus reported spend for the UTC day, counted like budgets.project_spend."""
-    return db.execute("""
+    from .team_sessions import spent
+    return spent(db, "member_id", member_id, budgets.day_of(now)) + db.execute("""
         SELECT COALESCE(SUM(CASE WHEN source IN ('provider_reported', 'client_estimate') AND cost_usd IS NOT NULL
                                  THEN cost_usd ELSE reserved_usd END), 0)
         FROM usage JOIN usage_members USING (attempt_id) WHERE member_id = ? AND day = ?

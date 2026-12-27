@@ -120,6 +120,11 @@ def quarantine(db, name):
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='pool'").fetchone():
             db.execute("UPDATE pool SET shared=0")  # sharing is consent: each owner gives it again
             db.execute("DELETE FROM invites WHERE used_by IS NULL")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='session_machines'").fetchone():
+            # Their tokens were in the archive and the key that signs permissions was not: each one joins again.
+            db.execute("UPDATE session_machines SET active=0")
+            db.execute("DELETE FROM session_shares")
+            db.execute("DELETE FROM session_codes")
     elif name == FLEET:
         db.execute("UPDATE devices SET state='revoked', revoked=coalesce(revoked, ?)", (time(),))
         db.execute("UPDATE certs SET state='revoked'")

@@ -83,6 +83,10 @@ ROUTES = {
     ("PUT", "/v1/routing/profiles/{kind}"): ("maintainer", None),
     ("DELETE", "/v1/routing/profiles/{kind}"): ("maintainer", None),
     ("POST", "/v1/pipelines"): ("maintainer", None),
+    ("GET", "/v1/team-sessions"): ("viewer", None),  # filtered in the handler
+    ("POST", "/v1/team-sessions/codes"): ("viewer", None),  # their own Relay Code, to watch or to work
+    ("DELETE", "/v1/team-sessions/machines/{machine_id}"): ("viewer", None),  # own, or a maintainer: in relay.team_sessions
+    ("POST", "/v1/team-sessions/machines/{machine_id}/sessions/{thread_id:path}/stop"): ("member", None),  # likewise
 }
 
 

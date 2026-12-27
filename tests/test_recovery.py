@@ -74,6 +74,23 @@ def test_restore_paused_and_isolated(tmp_path):
         recovery.restore(restored, archive, key)
 
 
+def test_restore_ends_shares_of_team_machines(tmp_path):
+    original, restored = tmp_path / "hub", tmp_path / "restored"
+    seed(original)
+    with closing(Store(original / recovery.HUB)) as hub, hub._transaction() as db:
+        db.execute("INSERT INTO session_machines VALUES ('m1', 'owner', 'env', 'box', 'hash', 1, NULL, 1)")
+        db.execute("INSERT INTO session_shares VALUES ('m1', 'web', 'work', 1, '[]')")
+        db.execute("INSERT INTO session_codes VALUES ('hash', 'owner', 9e9)")
+    archive, key = tmp_path / "demo.backup", tmp_path / "backup.key"
+    recovery.create_file(key, Fernet.generate_key())
+    recovery.backup(original, archive, key)
+    recovery.restore(restored, archive, key)
+    with closing(sqlite3.connect(restored / recovery.HUB)) as db:
+        assert db.execute("SELECT active FROM session_machines").fetchall() == [(0,)]
+        assert db.execute("SELECT count(*) FROM session_shares").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM session_codes").fetchone() == (0,)
+
+
 def test_corruption_and_bad_key(tmp_path):
     original, restored = tmp_path / "hub", tmp_path / "restored"
     seed(original)

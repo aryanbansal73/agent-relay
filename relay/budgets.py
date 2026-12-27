@@ -72,8 +72,10 @@ def _profile(fleet, worker_id, adapter):
 
 def project_spend(db, project, now):
     """Reserved plus measured spend for the UTC day. A reported cost replaces the reservation;
-    an attempt that is still running or reported none keeps reserving its task's cost limit."""
-    return db.execute("""
+    an attempt that is still running or reported none keeps reserving its task's cost limit.
+    Team sessions count with what their machines reported."""
+    from .team_sessions import spent
+    return spent(db, "project", project, day_of(now)) + db.execute("""
         SELECT COALESCE(SUM(CASE WHEN source IN ('provider_reported', 'client_estimate') AND cost_usd IS NOT NULL
                                  THEN cost_usd ELSE reserved_usd END), 0)
         FROM usage WHERE project = ? AND day = ?
